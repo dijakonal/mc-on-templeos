@@ -85,6 +85,19 @@ The port renders and plays the full game (measured ~88 FPS under Xvfb). The
 underwater overlay, per-pixel fog and HUD text all go through the same code
 paths as the TempleOS builds.
 
+### HolyGL: a software OpenGL-style pipeline (`src/HGL.HC`)
+
+A from-scratch 3D pipeline in HolyC: eye-space polygons in, perspective-
+correct textured pixels out, with a z-buffer (free-order submission),
+per-pixel distance fog and alpha blending — the programming model of
+OpenGL's fixed-function subset, implemented the only way TempleOS allows:
+in software.  The rasterizer core is verified against a host build (a
+perspective-correct checkerboard test).  The GPU build embeds it and can
+switch its world rendering to the z-buffered path with
+`HOLYCRAFT_HGL=1 make_gpu_source.py` — experimental: the integration
+still has an intermittent wild-jump crash under investigation (the
+default build remains on the proven painter's-algorithm path).
+
 ### HolyJVM: Java bytecode on TempleOS
 
 `src/JVM.HC` is a from-scratch JVM (class-file parser + bytecode

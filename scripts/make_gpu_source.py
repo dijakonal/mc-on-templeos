@@ -694,6 +694,16 @@ CLOUDS_CODE = """U0 EmitClouds()
                 fdir[fi] = dir;
                 ffogT[fi] = 0;
                 fdepth[fi] = depth;
+                hgl_nv[fi] = nv;
+                for (k = 0; k < nv; k++) {
+                  hgl_ex[fi * 5 + k] = ox[k];
+                  hgl_ey[fi * 5 + k] = oy[k];
+                  hgl_ez[fi * 5 + k] = oz[k];
+                  hgl_uu[fi * 5 + k] = 0;
+                  hgl_vv[fi * 5 + k] = 0;
+                }
+                hgl_col[fi] = ca;
+                hgl_texb[fi] = 0;
                 fcount++;
               }
             }
@@ -894,6 +904,7 @@ U0 DrawSky()
   if (fade > 0.02)
     DrawSkyBody(-dx, -dy, -dz, 6, GpuRgb(228, 232, 240), GpuRgb(150, 158, 176),
                 ToI64(fade * 255.0));
+  HGLSetFog(mcr_fog_col, MC_FOG_START, MC_FOG_SPAN);
 }
 
 U0 DrawCrackOverlay()
@@ -1105,7 +1116,9 @@ def main():
                      'gpu helpers after framebuffer globals')
     s = replace_once(s, 'U8   *fcolA;\nU8   *fcolB;',
                      'U32  *fcolA;\nU32  *fcolB;\nU8   *falpha;\n'
-                        'I64  *ftu;\nI64  *ftv;\nI64  *fiw;\nI64  *fblk;\nI64  *fdir;', 'face colors')
+                        'I64  *ftu;\nI64  *ftv;\nI64  *fiw;\nI64  *fblk;\nI64  *fdir;\n'
+                        'I64  *hgl_nv;\nF64  *hgl_ex;\nF64  *hgl_ey;\nF64  *hgl_ez;\n'
+                        'I64  *hgl_uu;\nI64  *hgl_vv;\nU32  *hgl_col;\nI64  *hgl_texb;', 'face colors')
     s = replace_once(s, '  fcolA   = MAlloc(MC_MAX_FACES);\n  fcolB   = MAlloc(MC_MAX_FACES);',
                      '  fcolA   = MAlloc(MC_MAX_FACES * 4);\n  fcolB   = MAlloc(MC_MAX_FACES * 4);\n  falpha  = MAlloc(MC_MAX_FACES);\n'
                         '  ftu     = MAlloc(MC_MAX_FACES * 5 * 8);\n'
@@ -1113,7 +1126,15 @@ def main():
                         '  fiw     = MAlloc(MC_MAX_FACES * 5 * 8);\n'
                         '  fblk    = MAlloc(MC_MAX_FACES * 8);\n'
                         '  fdir    = MAlloc(MC_MAX_FACES * 8);\n'
-                        '  face_cols = MAlloc(MC_MAX_FACES * 16 * 4);', 'face alloc')
+                        '  face_cols = MAlloc(MC_MAX_FACES * 16 * 4);\n'
+                        '  hgl_nv  = MAlloc(MC_MAX_FACES * 8);\n'
+                        '  hgl_ex  = MAlloc(MC_MAX_FACES * 5 * 8);\n'
+                        '  hgl_ey  = MAlloc(MC_MAX_FACES * 5 * 8);\n'
+                        '  hgl_ez  = MAlloc(MC_MAX_FACES * 5 * 8);\n'
+                        '  hgl_uu  = MAlloc(MC_MAX_FACES * 5 * 8);\n'
+                        '  hgl_vv  = MAlloc(MC_MAX_FACES * 5 * 8);\n'
+                        '  hgl_col = MAlloc(MC_MAX_FACES * 4);\n'
+                        '  hgl_texb = MAlloc(MC_MAX_FACES * 8);', 'face alloc')
     s = replace_once(s, '  face_light[D_POSZ] = 0.45; face_light[D_NEGZ] = 0.45;\n}',
                      '  face_light[D_POSZ] = 0.45; face_light[D_NEGZ] = 0.45;\n'
                         '  GpuTextureInit;\n  GpuFontInit;\n  GpuSkyInit;\n}', 'font init')
@@ -1174,9 +1195,51 @@ def main():
                         '    face_cols[fi * 16 + i] = GpuMix(ca, cb, i * 16);\n'
                         '  }', 'fog scale')
 
+    # HolyGL face records: eye-space vertices + UVs + base color per face,
+    # stored by EmitFace and drawn by the HolyGL path in DrawWorld.
+    s = replace_once(s, '  fdepth[fi]  = depth;\n  fcount++;\n  return TRUE;',
+'''  fdepth[fi]  = depth;
+  hgl_nv[fi] = nv;
+  for (i = 0; i < nv; i++) {
+    hgl_ex[fi * 5 + i] = ox[i];
+    hgl_ey[fi * 5 + i] = oy[i];
+    hgl_ez[fi * 5 + i] = oz[i];
+    hgl_uu[fi * 5 + i] = cu[i];
+    hgl_vv[fi * 5 + i] = cv[i];
+  }
+  hgl_col[fi]  = ca;
+  hgl_texb[fi] = (blk * 6 + dir) * 256;
+  fcount++;
+  return TRUE;''', 'holygl face record')
+
     s = cut_replace(s, 'U0 DrawSkyBody(F64 dx, F64 dy, F64 dz, I64 radius, U8 core, U8 ring)',
                     '// =============================== GAMEPLAY',
                     SKY_HUD, 'sky and hud')
+
+    # HolyGL: always embed the software GL pipeline (HGLSetFog is called
+    # from DrawSky); switch DrawWorld to the z-buffered path only with
+    # HOLYCRAFT_HGL=1 (experimental: a wild-jump crash under investigation).
+    hgl_src = open(os.path.join(ROOT, 'src', 'HGL.HC')).read()
+    s = replace_once(s, 'U0 DrawWorld()\n{', hgl_src + '\nU0 DrawWorld()\n{', 'holygl embed')
+    if os.environ.get('HOLYCRAFT_HGL') == '1':
+        s = replace_once(s, '''U0 DrawWorld()
+{
+  I64 i, b;
+  for (b = 255; b >= 0; b--)
+    for (i = bhead[b]; i >= 0; i = bnext[i])
+      FillFace(i);
+}''', '''U0 DrawWorld()
+{
+  I64 i, b;
+  HGLClearZ;
+  // opaque pass: z-buffered, submission order
+  for (i = 0; i < fcount; i++)
+    if (falpha[i] == 255) HGLFace(i);
+  // translucent pass: far -> near
+  for (b = 255; b >= 0; b--)
+    for (i = bhead[b]; i >= 0; i = bnext[i])
+      if (falpha[i] != 255) HGLFace(i);
+}''', 'holygl drawworld')
 
     # Clouds: replace the 16-color stub with translucent drifting quads at
     # cloud height (both facings, so they read from above and below).
@@ -1195,7 +1258,9 @@ def main():
                      '  gpu_back = MAlloc(gpu_w * gpu_h * 4);\n'
                         '  db = gpu_back;\n'
                         '  stride = gpu_stride;\n'
-                        '  scr_w = gpu_w;\n  scr_h = gpu_h;', 'fb init')
+                        '  scr_w = gpu_w;\n  scr_h = gpu_h;\n'
+                        '  HGLInit(db, gpu_w, gpu_h, gpu_stride);\n'
+                        '  HGLSetProjection(gpu_focal);', 'fb init')
     s = s.replace('  scr_w = gr.dc->width;\n  scr_h = gr.dc->height;\n',
                   '  scr_w = gpu_w;\n  scr_h = gpu_h;\n')
     s = replace_once(s, '  Sleep(5);',
