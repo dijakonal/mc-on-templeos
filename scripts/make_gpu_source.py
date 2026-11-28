@@ -268,6 +268,7 @@ U32 *gpu_back;                           // RGB back buffer
 U8  *gl_tos_fb;                          // gr.dc->body in fallback mode
 I64  gl_tos_stride;
 Bool gl_vbe;
+I64  gl_flip, gl_bank;                   // VBE page-flip state
 I64  gpu_w, gpu_h, gpu_stride;
 F64  gpu_focal;
 U32  gl_pal[16];
@@ -370,7 +371,7 @@ U0 GLInit()
   GpuVbeSet(3, 32);
   GpuVbeSet(5, 0);
   GpuVbeSet(6, GPU_W);
-  GpuVbeSet(7, GPU_H);
+  GpuVbeSet(7, GPU_H * 2);               // two banks for page flipping
   GpuVbeSet(8, 0);
   GpuVbeSet(9, 0);
   GpuVbeSet(4, 0x41);                    // enabled + linear framebuffer
@@ -378,7 +379,18 @@ U0 GLInit()
   gl_vbe = TRUE;
   gpu_w = GPU_W;  gpu_h = GPU_H;  gpu_stride = GPU_W;
   gpu_focal = MC_FOCAL * GPU_W / 640.0;  // keep the 640x480 field of view
-  Print("HolyCraft GL: Bochs VBE %d x %d x 32 at %x\n", gpu_w, gpu_h, base);
+  // Driver layer: with a doubled virtual height the present becomes a
+  // single VBE register write (page flip) and the renderer draws
+  // straight into the hidden VRAM bank - no RAM back buffer, no copy.
+  gl_flip = FALSE;
+  gl_bank = 1;
+  gpu_back = NULL;
+  if (GpuVbeGet(7) == GPU_H * 2) {
+    gl_flip = TRUE;
+    gpu_back = base + GPU_W * GPU_H;     // render into the hidden bank
+  }
+  Print("HolyCraft GL: Bochs VBE %d x %d x 32 at %x flip=%d\n",
+        gpu_w, gpu_h, base, gl_flip);
 }
 
 U32 GpuRgb(I64 r, I64 g, I64 b)
@@ -443,6 +455,15 @@ U0 GLPresent()
   I64 x, y;
   U8 *dst;
   if (gl_vbe) {
+    if (gl_flip) {
+      // show the bank we just rendered, then hand the other bank to the
+      // renderer; the present itself is one VBE register write
+      GpuVbeSet(9, gl_bank * gpu_h);
+      gl_bank ^= 1;
+      gpu_back = gpu_fb + gl_bank * gpu_stride * gpu_h;
+      db = gpu_back;
+      return;
+    }
     MemCpy(gpu_fb, gpu_back, gpu_w * gpu_h * 4);
     return;
   }
@@ -1030,8 +1051,12 @@ U0 DrawHud(I64 fps)
   Bool hit;
   U8 *s;
   GpuRect(0, 0, scr_w, 24, GpuRgb(16, 24, 36));
-  if (hgl_atlas) s = MStrPrint("HOLYCRAFT A FPS %d X %.1f Y %.1f Z %.1f", fps, P.x, P.y, P.z);
-  else s = MStrPrint("HOLYCRAFT ? FPS %d X %.1f Y %.1f Z %.1f", fps, P.x, P.y, P.z);
+  if (hgl_atlas)
+    s = MStrPrint("HOLYCRAFT A FPS %d B%d D%d P%d X %.1f Y %.1f Z %.1f",
+                  fps, pct_b, pct_d, pct_p, P.x, P.y, P.z);
+  else
+    s = MStrPrint("HOLYCRAFT ? FPS %d B%d D%d P%d X %.1f Y %.1f Z %.1f",
+                  fps, pct_b, pct_d, pct_p, P.x, P.y, P.z);
   GpuText(s, 6, 5, GpuRgb(255, 255, 255), 2);
   Free(s);
   if (P.flying) GpuText("FLYING", 6, 28, GpuRgb(255, 213, 79), 2);
@@ -1235,9 +1260,12 @@ def main():
 {
   I64 i, b;
   HGLClearZ;
-  // opaque pass: z-buffered, submission order
-  for (i = 0; i < fcount; i++)
-    if (falpha[i] == 255) HGLFace(i);
+  // opaque pass: NEAR to FAR (bucket 0 = nearest) so the z-buffer
+  // rejects occluded pixels before any shading work - early-z, the
+  // same reason GPUs sort front to back
+  for (b = 0; b < 256; b++)
+    for (i = bhead[b]; i >= 0; i = bnext[i])
+      if (falpha[i] == 255) HGLFace(i);
   // translucent pass, far -> near: clouds stay on the 2D path (they
   // read as above-weather), water through HolyGL with per-texel alpha
   for (b = 255; b >= 0; b--)
@@ -1260,7 +1288,7 @@ def main():
                      '  InitBlocks;\n  GLInit;\n  GpuUnderwaterInit;\n  GpuFogInit;\n  InitRendererTables;', 'gl init call')
     s = replace_once(s, '  db = gr.dc->body;\n  stride = gr.dc->width_internal;\n'
                         '  scr_w = gr.dc->width;\n  scr_h = gr.dc->height;',
-                     '  gpu_back = MAlloc(gpu_w * gpu_h * 4);\n'
+                     '  if (!gpu_back) gpu_back = MAlloc(gpu_w * gpu_h * 4);\n'
                         '  db = gpu_back;\n'
                         '  stride = gpu_stride;\n'
                         '  scr_w = gpu_w;\n  scr_h = gpu_h;\n'
@@ -1269,8 +1297,46 @@ def main():
                         '  HGLLoadAtlas;\n', 'fb init')
     s = s.replace('  scr_w = gr.dc->width;\n  scr_h = gr.dc->height;\n',
                   '  scr_w = gpu_w;\n  scr_h = gpu_h;\n')
+    # driver layer: TSC stage instrumentation (build/draw/present costs
+    # as a percentage of the frame, shown on the HUD)
+    s = replace_once(s, 'I64 fps, frames;',
+                     'I64 fps, frames;\n'
+                     'I64 tsc_build, tsc_draw, tsc_present, tsc_frame;\n'
+                     'I64 tsc_q0, pct_b, pct_d, pct_p;', 'tsc globals')
+    s = replace_once(s, '  I64 x, y, u, bx, by, bz;',
+                     '  I64 x, y, u, bx, by, bz, q;', 'gameframe locals')
+    s = replace_once(s, '  t1 = NowSecs();',
+                     '  tsc_q0 = GetTSC();\n  t1 = NowSecs();', 'frame start')
+    s = replace_once(s, '  BuildFaceList;\n  DrawSky;\n  DrawWorld;',
+                     '  q = GetTSC();\n'
+                     '  BuildFaceList;\n'
+                     '  tsc_build += GetTSC() - q;\n'
+                     '  DrawSky;\n'
+                     '  q = GetTSC();\n'
+                     '  DrawWorld;\n'
+                     '  tsc_draw += GetTSC() - q;', 'build/draw timing')
+    s = replace_once(s, """  if (t1 - fps_t >= 1.0) {
+    fps = frames / (t1 - fps_t);
+    frames = 0;
+    fps_t = t1;
+  }""", """  if (t1 - fps_t >= 1.0) {
+    fps = frames / (t1 - fps_t);
+    frames = 0;
+    fps_t = t1;
+    pct_b = 0;  pct_d = 0;  pct_p = 0;
+    if (tsc_frame > 0) {
+      pct_b = tsc_build * 100 / tsc_frame;
+      pct_d = tsc_draw * 100 / tsc_frame;
+      pct_p = tsc_present * 100 / tsc_frame;
+    }
+    tsc_build = 0;  tsc_draw = 0;  tsc_present = 0;  tsc_frame = 0;
+  }""", 'fps percentages')
     s = replace_once(s, '  Sleep(5);',
-                     '  GLPresent;\n'
+                     '  q = GetTSC();\n'
+                        '  GLPresent;\n'
+                        '  tsc_present += GetTSC() - q;\n'
+                        '  tsc_frame += GetTSC() - tsc_q0;\n'
+                        '  hgl_fb = gpu_back;\n'
                         '  Sleep(5);', 'present frame')
 
     s = ('// HolyCraft graphical-layer build generated by make_gpu_source.py.\n'

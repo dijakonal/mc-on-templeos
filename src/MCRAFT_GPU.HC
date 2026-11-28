@@ -174,6 +174,8 @@ I64 fall_n;
 // forward references.
 Bool quit;
 I64 fps, frames;
+I64 tsc_build, tsc_draw, tsc_present, tsc_frame;
+I64 tsc_q0, pct_b, pct_d, pct_p;
 F64 t0, fps_t, phys_acc;
 
 // ---- tiny math helpers (named to avoid clobbering TempleOS builtins) ----
@@ -838,6 +840,7 @@ U32 *gpu_back;                           // RGB back buffer
 U8  *gl_tos_fb;                          // gr.dc->body in fallback mode
 I64  gl_tos_stride;
 Bool gl_vbe;
+I64  gl_flip, gl_bank;                   // VBE page-flip state
 I64  gpu_w, gpu_h, gpu_stride;
 F64  gpu_focal;
 U32  gl_pal[16];
@@ -940,7 +943,7 @@ U0 GLInit()
   GpuVbeSet(3, 32);
   GpuVbeSet(5, 0);
   GpuVbeSet(6, GPU_W);
-  GpuVbeSet(7, GPU_H);
+  GpuVbeSet(7, GPU_H * 2);               // two banks for page flipping
   GpuVbeSet(8, 0);
   GpuVbeSet(9, 0);
   GpuVbeSet(4, 0x41);                    // enabled + linear framebuffer
@@ -948,7 +951,18 @@ U0 GLInit()
   gl_vbe = TRUE;
   gpu_w = GPU_W;  gpu_h = GPU_H;  gpu_stride = GPU_W;
   gpu_focal = MC_FOCAL * GPU_W / 640.0;  // keep the 640x480 field of view
-  Print("HolyCraft GL: Bochs VBE %d x %d x 32 at %x\n", gpu_w, gpu_h, base);
+  // Driver layer: with a doubled virtual height the present becomes a
+  // single VBE register write (page flip) and the renderer draws
+  // straight into the hidden VRAM bank - no RAM back buffer, no copy.
+  gl_flip = FALSE;
+  gl_bank = 1;
+  gpu_back = NULL;
+  if (GpuVbeGet(7) == GPU_H * 2) {
+    gl_flip = TRUE;
+    gpu_back = base + GPU_W * GPU_H;     // render into the hidden bank
+  }
+  Print("HolyCraft GL: Bochs VBE %d x %d x 32 at %x flip=%d\n",
+        gpu_w, gpu_h, base, gl_flip);
 }
 
 U32 GpuRgb(I64 r, I64 g, I64 b)
@@ -1013,6 +1027,15 @@ U0 GLPresent()
   I64 x, y;
   U8 *dst;
   if (gl_vbe) {
+    if (gl_flip) {
+      // show the bank we just rendered, then hand the other bank to the
+      // renderer; the present itself is one VBE register write
+      GpuVbeSet(9, gl_bank * gpu_h);
+      gl_bank ^= 1;
+      gpu_back = gpu_fb + gl_bank * gpu_stride * gpu_h;
+      db = gpu_back;
+      return;
+    }
     MemCpy(gpu_fb, gpu_back, gpu_w * gpu_h * 4);
     return;
   }
@@ -3153,10 +3176,13 @@ U0 HGLSetFog(U32 col)
 U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez)
 {
   F64 sx[5], sy[5], A[5], B[5], W[5];
+  F64 edy[5], esx[5], eA[5], eB[5], eW[5];
+  I64 kn[5];
   F64 t, ya, yb, xa, xb, xl, xr, Al, Ar, Bl, Br, Wl, Wr, xspan, t0;
   I64 i, j, k, y, y0, y1, x, x0, x1, srow, zrow, ti;
   I64 tul, tur, tvl, tvr, twl, twr, tu, tv, ww, du, dv, dw;
   I64 izq, inv, upx, upy, tx, ty, fb, a;
+  I64 fmr, fmg, fmb;
   U32 ccol;
   F64 miny, maxy, minsx, maxsx;
   if (nv < 3) return;
@@ -3181,6 +3207,25 @@ U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez)
   }
   y0 = IClamp(ToI64(Ceil(miny)), 0, hgl_h - 1);
   y1 = IClamp(ToI64(Floor(maxy)), 0, hgl_h - 1);
+  // Per-edge setup: one reciprocal per edge instead of one divide per
+  // scanline crossing, and precomputed next-vertex indices (the old
+  // per-scanline % was a divide too).
+  for (j = 0; j < nv; j++) {
+    k = j + 1;
+    if (k == nv) k = 0;
+    kn[j] = k;
+    ya = sy[j];
+    yb = sy[k];
+    if (ya == yb) {
+      edy[j] = 0;                        // horizontal edge never crosses
+    } else {
+      edy[j] = 1.0 / (yb - ya);
+      esx[j] = (sx[k] - sx[j]) * edy[j];
+      eA[j]  = (A[k] - A[j]) * edy[j];
+      eB[j]  = (B[k] - B[j]) * edy[j];
+      eW[j]  = (W[k] - W[j]) * edy[j];
+    }
+  }
   // Far or grazing faces minify the texture heavily; point sampling
   // them turns into noise, so switch to the 8x8 box-filtered mip bank
   // (the software stand-in for MC's mipmaps).  Threshold: projected
@@ -3196,23 +3241,22 @@ U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez)
     Al = 0;  Bl = 0;  Wl = 1;
     Ar = 0;  Br = 0;  Wr = 1;
     for (j = 0; j < nv; j++) {
-      k = (j + 1) % nv;
       ya = sy[j];
-      yb = sy[k];
-      if (ya != yb && ((y >= ya && y < yb) || (y >= yb && y < ya))) {
-        t = (y - ya) / (yb - ya);
-        xa = sx[j] + (sx[k] - sx[j]) * t;
+      yb = sy[kn[j]];
+      if (edy[j] != 0 && ((y >= ya && y < yb) || (y >= yb && y < ya))) {
+        t = y - ya;                    // delta form: slopes carry edy
+        xa = sx[j] + esx[j] * t;
         if (xa < xl) {
           xl = xa;
-          Al = A[j] + (A[k] - A[j]) * t;
-          Bl = B[j] + (B[k] - B[j]) * t;
-          Wl = W[j] + (W[k] - W[j]) * t;
+          Al = A[j] + eA[j] * t;
+          Bl = B[j] + eB[j] * t;
+          Wl = W[j] + eW[j] * t;
         }
         if (xa > xr) {
           xr = xa;
-          Ar = A[j] + (A[k] - A[j]) * t;
-          Br = B[j] + (B[k] - B[j]) * t;
-          Wr = W[j] + (W[k] - W[j]) * t;
+          Ar = A[j] + eA[j] * t;
+          Br = B[j] + eB[j] * t;
+          Wr = W[j] + eW[j] * t;
         }
       }
     }
@@ -3264,7 +3308,18 @@ U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez)
               hgl_z[zrow + x] = izq;
               if (hgl_fogt > 0) {
                 fb = hgl_fog_lut[izq];
-                if (fb > 0) ccol = GpuMix(ccol, hgl_fog_col, fb);
+                if (fb > 0) {
+                  // inline fog blend: inputs are bounded (fb 0..255,
+                  // channels 0..255) so no clamping is needed and we
+                  // avoid a GpuMix call per pixel
+                  fmr = (((ccol >> 16) & 255) * (256 - fb)
+                      + ((hgl_fog_col >> 16) & 255) * fb) >> 8;
+                  fmg = (((ccol >> 8) & 255) * (256 - fb)
+                      + ((hgl_fog_col >> 8) & 255) * fb) >> 8;
+                  fmb = ((ccol & 255) * (256 - fb)
+                      + (hgl_fog_col & 255) * fb) >> 8;
+                  ccol = (fmr << 16) | (fmg << 8) | fmb;
+                }
               }
               if (a == 255) hgl_fb[srow + x] = ccol;
               else hgl_fb[srow + x] = GpuMix(hgl_fb[srow + x], ccol, a);
@@ -3300,9 +3355,17 @@ U0 HGLLoadAtlas()
   hgl_atlas = MAlloc(65536 * 16);
   MemCpy(hgl_atlas + 16384 * 15, raw, 65536);
   Free(raw);
+  for (l = 0; l < 15; l++) {
+    pct = ToI64((l + 1) * 100.0 / 16.0);
+    for (k = 0; k < 16384; k++) {
+      p = hgl_atlas[16384 * 15 + k];
+      hgl_atlas[16384 * l + k] = GpuScale(p & 0xFFFFFF, pct) | (p & 0xFF000000);
+    }
+  }
   // Build a 2x2 box-filtered 8x8 mip of every tile, per light copy, so
   // distant and grazing faces sample averaged texels instead of
   // point-sampled noise (the software stand-in for MC's mipmaps).
+  // AFTER the light copies: the mips average the shaded texels.
   hgl_mip = MAlloc(16 * 48 * 64 * 4);
   for (l = 0; l < 16; l++)
     for (t = 0; t < 48; t++)
@@ -3322,13 +3385,6 @@ U0 HGLLoadAtlas()
           dst[my * 8 + mx] = (((r + 2) >> 2) << 16) | (((g + 2) >> 2) << 8)
                            | ((b + 2) >> 2) | (((a + 2) >> 2) << 24);
         }
-  for (l = 0; l < 15; l++) {
-    pct = ToI64((l + 1) * 100.0 / 16.0);
-    for (k = 0; k < 16384; k++) {
-      p = hgl_atlas[16384 * 15 + k];
-      hgl_atlas[16384 * l + k] = GpuScale(p & 0xFFFFFF, pct) | (p & 0xFF000000);
-    }
-  }
 }
 
 // Game glue: draw renderer face fi from the face arrays.  Embedded by
@@ -3392,9 +3448,12 @@ U0 DrawWorld()
 {
   I64 i, b;
   HGLClearZ;
-  // opaque pass: z-buffered, submission order
-  for (i = 0; i < fcount; i++)
-    if (falpha[i] == 255) HGLFace(i);
+  // opaque pass: NEAR to FAR (bucket 0 = nearest) so the z-buffer
+  // rejects occluded pixels before any shading work - early-z, the
+  // same reason GPUs sort front to back
+  for (b = 0; b < 256; b++)
+    for (i = bhead[b]; i >= 0; i = bnext[i])
+      if (falpha[i] == 255) HGLFace(i);
   // translucent pass, far -> near: clouds stay on the 2D path (they
   // read as above-weather), water through HolyGL with per-texel alpha
   for (b = 255; b >= 0; b--)
@@ -3619,8 +3678,12 @@ U0 DrawHud(I64 fps)
   Bool hit;
   U8 *s;
   GpuRect(0, 0, scr_w, 24, GpuRgb(16, 24, 36));
-  if (hgl_atlas) s = MStrPrint("HOLYCRAFT A FPS %d X %.1f Y %.1f Z %.1f", fps, P.x, P.y, P.z);
-  else s = MStrPrint("HOLYCRAFT ? FPS %d X %.1f Y %.1f Z %.1f", fps, P.x, P.y, P.z);
+  if (hgl_atlas)
+    s = MStrPrint("HOLYCRAFT A FPS %d B%d D%d P%d X %.1f Y %.1f Z %.1f",
+                  fps, pct_b, pct_d, pct_p, P.x, P.y, P.z);
+  else
+    s = MStrPrint("HOLYCRAFT ? FPS %d B%d D%d P%d X %.1f Y %.1f Z %.1f",
+                  fps, pct_b, pct_d, pct_p, P.x, P.y, P.z);
   GpuText(s, 6, 5, GpuRgb(255, 255, 255), 2);
   Free(s);
   if (P.flying) GpuText("FLYING", 6, 28, GpuRgb(255, 213, 79), 2);
@@ -3761,9 +3824,10 @@ F64 NowSecs()
 
 U0 GameFrame()
 {
-  I64 x, y, u, bx, by, bz;
+  I64 x, y, u, bx, by, bz, q;
   F64 t1, dt;
   Bool underwater;
+  tsc_q0 = GetTSC();
   t1 = NowSecs();
   dt = t1 - t0;
   t0 = t1;
@@ -3786,9 +3850,13 @@ U0 GameFrame()
   UpdateCamera;
   scr_w = gpu_w;
   scr_h = gpu_h;
+  q = GetTSC();
   BuildFaceList;
+  tsc_build += GetTSC() - q;
   DrawSky;
+  q = GetTSC();
   DrawWorld;
+  tsc_draw += GetTSC() - q;
   bx = P.x; by = P.y + MC_EYE; bz = P.z;
   underwater = GetBlock(bx, by, bz) == B_WATER;
   if (underwater)
@@ -3801,9 +3869,20 @@ U0 GameFrame()
     fps = frames / (t1 - fps_t);
     frames = 0;
     fps_t = t1;
+    pct_b = 0;  pct_d = 0;  pct_p = 0;
+    if (tsc_frame > 0) {
+      pct_b = tsc_build * 100 / tsc_frame;
+      pct_d = tsc_draw * 100 / tsc_frame;
+      pct_p = tsc_present * 100 / tsc_frame;
+    }
+    tsc_build = 0;  tsc_draw = 0;  tsc_present = 0;  tsc_frame = 0;
   }
   DrawHud(fps);
+  q = GetTSC();
   GLPresent;
+  tsc_present += GetTSC() - q;
+  tsc_frame += GetTSC() - tsc_q0;
+  hgl_fb = gpu_back;
   Sleep(5);
 }
 
@@ -3826,7 +3905,7 @@ U0 HolyCraft()
   SpawnPlayer;
   last_mx = ms.pos.x;  last_my = ms.pos.y;
   prev_lb = prev_rb = prev_f = FALSE;
-  gpu_back = MAlloc(gpu_w * gpu_h * 4);
+  if (!gpu_back) gpu_back = MAlloc(gpu_w * gpu_h * 4);
   db = gpu_back;
   stride = gpu_stride;
   scr_w = gpu_w;
