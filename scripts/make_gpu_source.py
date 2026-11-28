@@ -694,16 +694,6 @@ CLOUDS_CODE = """U0 EmitClouds()
                 fdir[fi] = dir;
                 ffogT[fi] = 0;
                 fdepth[fi] = depth;
-                hgl_nv[fi] = nv;
-                for (k = 0; k < nv; k++) {
-                  hgl_ex[fi * 5 + k] = ox[k];
-                  hgl_ey[fi * 5 + k] = oy[k];
-                  hgl_ez[fi * 5 + k] = oz[k];
-                  hgl_uu[fi * 5 + k] = 0;
-                  hgl_vv[fi * 5 + k] = 0;
-                }
-                hgl_col[fi] = ca;
-                hgl_texb[fi] = 0;
                 fcount++;
               }
             }
@@ -904,7 +894,7 @@ U0 DrawSky()
   if (fade > 0.02)
     DrawSkyBody(-dx, -dy, -dz, 6, GpuRgb(228, 232, 240), GpuRgb(150, 158, 176),
                 ToI64(fade * 255.0));
-  HGLSetFog(mcr_fog_col, MC_FOG_START, MC_FOG_SPAN);
+  HGLSetFog(mcr_fog_col);
 }
 
 U0 DrawCrackOverlay()
@@ -1040,7 +1030,8 @@ U0 DrawHud(I64 fps)
   Bool hit;
   U8 *s;
   GpuRect(0, 0, scr_w, 24, GpuRgb(16, 24, 36));
-  s = MStrPrint("HOLYCRAFT FPS %d X %.1f Y %.1f Z %.1f", fps, P.x, P.y, P.z);
+  if (hgl_atlas) s = MStrPrint("HOLYCRAFT A FPS %d X %.1f Y %.1f Z %.1f", fps, P.x, P.y, P.z);
+  else s = MStrPrint("HOLYCRAFT ? FPS %d X %.1f Y %.1f Z %.1f", fps, P.x, P.y, P.z);
   GpuText(s, 6, 5, GpuRgb(255, 255, 255), 2);
   Free(s);
   if (P.flying) GpuText("FLYING", 6, 28, GpuRgb(255, 213, 79), 2);
@@ -1196,9 +1187,19 @@ def main():
                         '  }', 'fog scale')
 
     # HolyGL face records: eye-space vertices + UVs + base color per face,
-    # stored by EmitFace and drawn by the HolyGL path in DrawWorld.
+    # stored by EmitFace and drawn by the HolyGL path in DrawWorld.  The
+    # atlas tile origin is (tile & 7)*16 + (tile >> 3)*ATLAS_W where
+    # tile = blk*3 + variant (0 top, 1 side, 2 bottom).
+    s = replace_once(s, '  I64 i, j, nv, ci, cj, fi, cidx, x, y, sx, sy, xmin, xmax, ymin, ymax, st, blk;',
+                     '  I64 i, j, k, nv, ci, cj, fi, cidx, x, y, sx, sy, xmin, xmax, ymin, ymax, st, blk;',
+                     'emit face vars k')
     s = replace_once(s, '  fdepth[fi]  = depth;\n  fcount++;\n  return TRUE;',
 '''  fdepth[fi]  = depth;
+  j = 1;
+  if (dir == D_POSY) j = 0;
+  if (dir == D_NEGY) j = 2;
+  k = blk * 3 + j;
+  hgl_texb[fi] = (k & 7) * 16 + (k >> 3) * ATLAS_W;
   hgl_nv[fi] = nv;
   for (i = 0; i < nv; i++) {
     hgl_ex[fi * 5 + i] = ox[i];
@@ -1208,7 +1209,6 @@ def main():
     hgl_vv[fi * 5 + i] = cv[i];
   }
   hgl_col[fi]  = ca;
-  hgl_texb[fi] = (blk * 6 + dir) * 256;
   fcount++;
   return TRUE;''', 'holygl face record')
 
@@ -1235,10 +1235,12 @@ def main():
   // opaque pass: z-buffered, submission order
   for (i = 0; i < fcount; i++)
     if (falpha[i] == 255) HGLFace(i);
-  // translucent pass: far -> near
+  // translucent pass, far -> near: clouds stay on the 2D path (they
+  // read as above-weather), water through HolyGL with per-texel alpha
   for (b = 255; b >= 0; b--)
     for (i = bhead[b]; i >= 0; i = bnext[i])
-      if (falpha[i] != 255) HGLFace(i);
+      if (fblk[i] == B_AIR) FillFace(i);
+      else HGLFace(i);
 }''', 'holygl drawworld')
 
     # Clouds: replace the 16-color stub with translucent drifting quads at
@@ -1259,8 +1261,9 @@ def main():
                         '  db = gpu_back;\n'
                         '  stride = gpu_stride;\n'
                         '  scr_w = gpu_w;\n  scr_h = gpu_h;\n'
-                        '  HGLInit(db, gpu_w, gpu_h, gpu_stride);\n'
-                        '  HGLSetProjection(gpu_focal);', 'fb init')
+                        '  HGLInit(db, gpu_w, gpu_h, gpu_stride, MC_FOG_START, MC_FOG_SPAN);\n'
+                        '  HGLSetProjection(gpu_focal);\n'
+                        '  HGLLoadAtlas;\n', 'fb init')
     s = s.replace('  scr_w = gr.dc->width;\n  scr_h = gr.dc->height;\n',
                   '  scr_w = gpu_w;\n  scr_h = gpu_h;\n')
     s = replace_once(s, '  Sleep(5);',
@@ -1271,7 +1274,9 @@ def main():
          '// RGB back buffer with Bochs VBE 800x600x32 when available, otherwise\n'
          '// the TempleOS 640x480/16-color backend. Frames are double-buffered\n'
          '// and block faces use classic 16x16 Minecraft-style textures with\n'
-         '// perspective-correct fixed-point UV interpolation.\n') + s
+         '// perspective-correct fixed-point UV interpolation.\n'
+         '#define ATLAS_W 128\n'
+         '#define ATLAS_COPIES 16\n') + s
     open(DST, 'w').write(s)
     print('wrote', DST, len(s), 'bytes')
 

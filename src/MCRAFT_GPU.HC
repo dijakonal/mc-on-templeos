@@ -3,6 +3,8 @@
 // the TempleOS 640x480/16-color backend. Frames are double-buffered
 // and block faces use classic 16x16 Minecraft-style textures with
 // perspective-correct fixed-point UV interpolation.
+#define ATLAS_W 128
+#define ATLAS_COPIES 16
 /*
                                     HolyCraft
 
@@ -2782,7 +2784,7 @@ Bool EmitFace(I64 bx, I64 by, I64 bz, I64 dir)
   F64 cx[4], cy[4], cz[4], ox[5], oy[5], oz[5], t, wx, wy, wz, depth, fogt, pp;
   I64 ou[5], ov[5], cu[5], cv[5];
   F64 sxx, syy, mind;
-  I64 i, j, nv, ci, cj, fi, cidx, x, y, sx, sy, xmin, xmax, ymin, ymax, st, blk;
+  I64 i, j, k, nv, ci, cj, fi, cidx, x, y, sx, sy, xmin, xmax, ymin, ymax, st, blk;
   U32 ca, cb, c;
   I64 lightpct;
   blk = world[WIdx(bx, by, bz)];
@@ -2868,6 +2870,11 @@ Bool EmitFace(I64 bx, I64 by, I64 bz, I64 dir)
     face_cols[fi * 16 + i] = GpuMix(ca, cb, i * 16);
   }
   fdepth[fi]  = depth;
+  j = 1;
+  if (dir == D_POSY) j = 0;
+  if (dir == D_NEGY) j = 2;
+  k = blk * 3 + j;
+  hgl_texb[fi] = (k & 7) * 16 + (k >> 3) * ATLAS_W;
   hgl_nv[fi] = nv;
   for (i = 0; i < nv; i++) {
     hgl_ex[fi * 5 + i] = ox[i];
@@ -2877,7 +2884,6 @@ Bool EmitFace(I64 bx, I64 by, I64 bz, I64 dir)
     hgl_vv[fi * 5 + i] = cv[i];
   }
   hgl_col[fi]  = ca;
-  hgl_texb[fi] = (blk * 6 + dir) * 256;
   fcount++;
   return TRUE;
 }
@@ -2976,16 +2982,6 @@ U0 EmitClouds()
                 fdir[fi] = dir;
                 ffogT[fi] = 0;
                 fdepth[fi] = depth;
-                hgl_nv[fi] = nv;
-                for (k = 0; k < nv; k++) {
-                  hgl_ex[fi * 5 + k] = ox[k];
-                  hgl_ey[fi * 5 + k] = oy[k];
-                  hgl_ez[fi * 5 + k] = oz[k];
-                  hgl_uu[fi * 5 + k] = 0;
-                  hgl_vv[fi * 5 + k] = 0;
-                }
-                hgl_col[fi] = ca;
-                hgl_texb[fi] = 0;
                 fcount++;
               }
             }
@@ -3046,12 +3042,23 @@ U0 BuildFaceList()
 // Eye-space convex polygons in, perspective-correct textured pixels out.
 // Features: z-buffer (free-order submission), per-pixel perspective-
 // correct texture mapping through a fixed-point reciprocal table,
-// per-pixel distance fog, alpha blending, backface-free submission.
+// per-pixel distance fog, alpha blending, backface-free submission,
+// and a true-color 128x128 texture atlas with 16 pre-shaded light
+// copies (level 15 = full bright, loaded from ::/Downloads/ATLAS.BIN
+// when the ISO carries one; otherwise the classic shade-ramp path).
 // No hardware, no drivers: this is the softpipe of HolyC.
 //
 // Depth convention: the z-buffer stores 4096/eye_z (fixed point) —
 // larger values are nearer.  The same quantity drives the perspective
 // divide and the fog lookup, so one interpolation serves three jobs.
+//
+// HGL_HOST: the Linux hcc bench (src/HGL_TEST.HC) defines this to hide
+// the game-glue section, which needs TempleOS file I/O and the game's
+// face arrays.
+
+#ifndef ATLAS_W
+#define ATLAS_W 128
+#endif
 
 F64  hgl_focal;                        // projection focal length in pixels
 I64  hgl_w, hgl_h, hgl_stride;
@@ -3060,20 +3067,32 @@ I32 *hgl_z;                            // z-buffer, 4096/eye_z per pixel
 U32  hgl_fog_col;                      // current fog color
 U8  *hgl_fog_lut;                      // fog amount 0..255 by 4096/eye_z slot
 U32 *hgl_inv;                          // 2^30 / w reciprocal table
+U32 *hgl_atlas;                        // true-color atlas, 16 light copies
 
-U0 HGLInit(U32 *fb, I64 w, I64 h, I64 stride)
+// Per-face draw state, set by the caller right before HGLRaster.  These
+// stay OUT of the argument list on purpose: TempleOS HolyC delivers
+// garbage for arguments beyond the first few register-passed ones (the
+// historical wild-jump crash and flat-shade bug both came from a 12-arg
+// call), so the rasterizer takes exactly six.
+U32 *hgl_ramp;                         // 16-entry shade ramp (fallback)
+U8  *hgl_texels;                       // 256 shade-index texels (fallback)
+U32 *hgl_atlas_p;                      // atlas tile base, selected light copy
+I64 hgl_atlas_stride;                  // atlas row stride in texels
+I64 hgl_alpha;                         // face alpha (fallback path)
+I64 hgl_fogt;                          // face fog amount 0..255
+I64 *hgl_cur_uu;                       // per-vertex U (4096-fixed), current face
+I64 *hgl_cur_vv;                       // per-vertex V (4096-fixed), current face
+
+// Zero the z-buffer.  MemSet on TempleOS; plain loop on the hcc bench.
+U0 HGLClearZ()
 {
-  I64 q;
-  hgl_fb = fb;
-  hgl_w = w;
-  hgl_h = h;
-  hgl_stride = stride;
-  hgl_z = MAlloc(w * h * 4);
-  hgl_fog_lut = MAlloc(65536);
-  hgl_inv = MAlloc(65537 * 4);
-  hgl_inv[0] = 0x40000000;
-  for (q = 1; q <= 65536; q++) hgl_inv[q] = 0x40000000 / q;
-  for (q = 0; q < w * h; q++) hgl_z[q] = 0;
+#ifdef HGL_HOST
+  I64 q, n;
+  n = hgl_w * hgl_h;
+  for (q = 0; q < n; q++) hgl_z[q] = 0;
+#else
+  MemSet(hgl_z, 0, hgl_w * hgl_h * 4);
+#endif
 }
 
 U0 HGLSetProjection(F64 focal)
@@ -3081,20 +3100,27 @@ U0 HGLSetProjection(F64 focal)
   hgl_focal = focal;
 }
 
-U0 HGLClearZ()
-{
-  I64 q, n;
-  n = hgl_w * hgl_h;
-  for (q = 0; q < n; q++) hgl_z[q] = 0;
-}
-
-// Rebuild the fog amount table.  Call once per frame: the fog COLOR may
-// change with the light level, the amounts only depend on depth.
-U0 HGLSetFog(U32 col, F64 start, F64 span)
+// One-time init: buffers, reciprocal table, and the fog AMOUNT table.
+// Fog amounts only depend on depth; set the color per frame with
+// HGLSetFog.  start/span are eye-space distances.
+U0 HGLInit(U32 *fb, I64 w, I64 h, I64 stride, F64 start, F64 span)
 {
   I64 q;
   F64 z, fogt;
-  hgl_fog_col = col;
+  hgl_fb = fb;
+  hgl_w = w;
+  hgl_h = h;
+  hgl_stride = stride;
+  hgl_z = MAlloc(w * h * 4);
+  hgl_fog_lut = MAlloc(65536);
+  hgl_inv = MAlloc(65537 * 4);
+  hgl_atlas = 0;                       // until HGLLoadAtlas succeeds
+  hgl_atlas_p = 0;
+  hgl_atlas_stride = 16;
+  hgl_alpha = 255;
+  hgl_fogt = 0;
+  hgl_inv[0] = 0x40000000;
+  for (q = 1; q <= 65536; q++) hgl_inv[q] = 0x40000000 / q;
   for (q = 1; q < 65536; q++) {
     z = 4096.0 / q;
     fogt = (z - start) / span;
@@ -3102,31 +3128,41 @@ U0 HGLSetFog(U32 col, F64 start, F64 span)
     hgl_fog_lut[q] = ToI64(fogt * 255.0);
   }
   hgl_fog_lut[0] = 255;
+  HGLClearZ;
+}
+
+// Per-frame fog color (O(1); amounts were built once in HGLInit).
+U0 HGLSetFog(U32 col)
+{
+  hgl_fog_col = col;
 }
 
 // Rasterize one convex polygon (3..5 vertices) given per-vertex eye-space
-// coordinates, per-vertex UVs (4096-fixed over the face), a 16-entry shade
-// ramp, the tile's 256 texel shade indices, an alpha and a face fog amount.
-U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez, I64 *uu, I64 *vv,
-             U32 *ramp, U8 *texels, I64 alpha, I64 fogt)
+// coordinates.  UVs and all texturing state come from the hgl_* globals:
+// TempleOS HolyC only passes the first few arguments reliably, so this
+// call deliberately takes exactly four.
+U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez)
 {
   F64 sx[5], sy[5], A[5], B[5], W[5];
   F64 t, ya, yb, xa, xb, xl, xr, Al, Ar, Bl, Br, Wl, Wr, xspan, t0;
   I64 i, j, k, y, y0, y1, x, x0, x1, srow, zrow, ti;
   I64 tul, tur, tvl, tvr, twl, twr, tu, tv, ww, du, dv, dw;
-  I64 izq, inv, upx, upy, tx, ty, fb;
+  I64 izq, inv, upx, upy, tx, ty, fb, a;
   U32 ccol;
   F64 miny, maxy;
   if (nv < 3) return;
   miny = 1e30;
   maxy = -1e30;
   for (i = 0; i < nv; i++) {
-    if (ez[i] < 0.05) return;           // defensive: pre-clipped input
+    // NaN-safe guard: NaN fails both >= and <=, negatives and near-zero
+    // eye depths are garbage that caused wild jumps through the
+    // reciprocal table before this existed.
+    if (!(ez[i] >= 0.05)) return;
     sx[i] = hgl_w * 0.5 + ex[i] * hgl_focal / ez[i];
     sy[i] = hgl_h * 0.5 - ey[i] * hgl_focal / ez[i];
     W[i]  = 4096.0 / ez[i];
-    A[i]  = uu[i] * W[i];               // u * 4096 / z
-    B[i]  = vv[i] * W[i];               // v * 4096 / z
+    A[i]  = hgl_cur_uu[i] * W[i];       // u * 4096 / z
+    B[i]  = hgl_cur_vv[i] * W[i];       // v * 4096 / z
     if (sy[i] < miny) miny = sy[i];
     if (sy[i] > maxy) maxy = sy[i];
   }
@@ -3184,19 +3220,27 @@ U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez, I64 *uu, I64 *vv,
         for (x = x0; x <= x1; x++) {
           izq = ww >> 16;
           if (izq > hgl_z[zrow + x]) {
-            hgl_z[zrow + x] = izq;
             inv = hgl_inv[izq];
             upx = (tu * inv) >> 46;
             upy = (tv * inv) >> 46;
             tx = (upx >> 8) & 15;
             ty = (upy >> 8) & 15;
-            ccol = ramp[(upx >> 8) & 15];   // BISECT: U-gradient instead of texels
-            if (fogt > 0) {
-              fb = hgl_fog_lut[izq];
-              if (fb > 0) ccol = GpuMix(ccol, hgl_fog_col, fb);
+            if (hgl_atlas_p) {
+              ccol = hgl_atlas_p[ty * hgl_atlas_stride + tx];
+              a = (ccol >> 24) & 255;
+            } else {
+              ccol = hgl_ramp[hgl_texels[(ty << 4) + tx]];
+              a = hgl_alpha;
             }
-            if (alpha == 255) hgl_fb[srow + x] = ccol;
-            else hgl_fb[srow + x] = GpuMix(hgl_fb[srow + x], ccol, alpha);
+            if (a > 0) {                // alpha test: atlas holes skip z
+              hgl_z[zrow + x] = izq;
+              if (hgl_fogt > 0) {
+                fb = hgl_fog_lut[izq];
+                if (fb > 0) ccol = GpuMix(ccol, hgl_fog_col, fb);
+              }
+              if (a == 255) hgl_fb[srow + x] = ccol;
+              else hgl_fb[srow + x] = GpuMix(hgl_fb[srow + x], ccol, a);
+            }
           }
           tu += du;  tv += dv;  ww += dw;
         }
@@ -3205,33 +3249,103 @@ U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez, I64 *uu, I64 *vv,
   }
 }
 
+#ifndef HGL_HOST
+
+// Load the true-color atlas embedded by the ISO patcher
+// (::/Downloads/ATLAS.BIN, one full-bright copy) and build the 16
+// light-level copies in memory: level 15 is the file, levels 0..14 are
+// GpuScale-darkened versions with the alpha byte preserved.
+U0 HGLLoadAtlas()
+{
+  I64 sz = 0, l, k, pct;
+  U8 *raw;
+  U32 p;
+  if (!FileFind("::/Downloads/ATLAS.BIN")) {
+    hgl_atlas = 0;
+    return;
+  }
+  raw = FileRead("::/Downloads/ATLAS.BIN", &sz);
+  if (!raw || sz < 65536) {
+    hgl_atlas = 0;
+    return;
+  }
+  hgl_atlas = MAlloc(65536 * 16);
+  MemCpy(hgl_atlas + 16384 * 15, raw, 65536);
+  Free(raw);
+  for (l = 0; l < 15; l++) {
+    pct = ToI64((l + 1) * 100.0 / 16.0);
+    for (k = 0; k < 16384; k++) {
+      p = hgl_atlas[16384 * 15 + k];
+      hgl_atlas[16384 * l + k] = GpuScale(p & 0xFFFFFF, pct) | (p & 0xFF000000);
+    }
+  }
+}
+
 // Game glue: draw renderer face fi from the face arrays.  Embedded by
 // make_gpu_source.py into the GPU build, after the face globals exist.
+// With an atlas loaded the face samples true-color texels from the light
+// copy matching its direction shading and the current day light;
+// otherwise it falls back to the classic 16-entry shade-ramp tiles.
 U0 HGLFace(I64 fi)
 {
-  I64 nv, i;
-  F64 ex[5], ey[5], ez[5], uu[5], vv[5];
-  U32 *ramp;
-  U8 *texels;
-  nv = hgl_nv[fi];
+  I64 nv, i, lightidx;
+  F64 ex[5], ey[5], ez[5], shade[6];
+  I64 uu[5], vv[5];                      // UVs are 4096-fixed I64s; F64
+  nv = hgl_nv[fi];                       // locals here bit-mangled them
   for (i = 0; i < nv; i++) {
     ex[i] = hgl_ex[fi * 5 + i];
     ey[i] = hgl_ey[fi * 5 + i];
     ez[i] = hgl_ez[fi * 5 + i];
     uu[i] = hgl_uu[fi * 5 + i];
     vv[i] = hgl_vv[fi * 5 + i];
+    // Game-range guard on eye depth: the renderer never emits faces
+    // beyond the fog distance, so anything outside this is a garbage
+    // record (the historical wild-jump crash).
+    if (ez[i] < 0.05 || ez[i] > 64.0) return;
   }
-  ramp = face_cols + fi * 16;
-  texels = gt_tex + hgl_texb[fi];
-  HGLRaster(nv, ex, ey, ez, uu, vv, ramp, texels, falpha[fi], ffogT[fi]);
+  hgl_ramp = face_cols + fi * 16;
+  hgl_fogt = ffogT[fi];
+  hgl_cur_uu = uu;
+  hgl_cur_vv = vv;
+  if (hgl_atlas) {
+    // Minecraft's classic directional shading (top 1.0, bottom 0.5,
+    // +-Z 0.8, +-X 0.6) times the day-night dim curve shared with the
+    // painter path (keep 0.35/0.65 in sync with EmitFace's lightpct).
+    shade[D_POSX] = 0.6;  shade[D_NEGX] = 0.6;
+    shade[D_POSY] = 1.0;  shade[D_NEGY] = 0.5;
+    shade[D_POSZ] = 0.8;  shade[D_NEGZ] = 0.8;
+    lightidx = ToI64(15.0 * (0.35 + 0.65 * day_light) * shade[fdir[fi]]
+                     + 0.5);
+    lightidx = IClamp(lightidx, 0, 15);
+    hgl_atlas_p = hgl_atlas + lightidx * 16384 + hgl_texb[fi];
+    hgl_atlas_stride = ATLAS_W;
+    hgl_alpha = 255;
+  } else {
+    // No atlas: classic shade-ramp tiles.  hgl_texb holds atlas tile
+    // origins, so recompute the gt_tex offset from the block and face.
+    hgl_atlas_p = 0;
+    hgl_atlas_stride = 16;
+    hgl_texels = gt_tex + (fblk[fi] * 6 + fdir[fi]) * 256;
+    hgl_alpha = falpha[fi];
+  }
+  HGLRaster(nv, ex, ey, ez);
 }
+
+#endif  // HGL_HOST
 
 U0 DrawWorld()
 {
   I64 i, b;
+  HGLClearZ;
+  // opaque pass: z-buffered, submission order
+  for (i = 0; i < fcount; i++)
+    if (falpha[i] == 255) HGLFace(i);
+  // translucent pass, far -> near: clouds stay on the 2D path (they
+  // read as above-weather), water through HolyGL with per-texel alpha
   for (b = 255; b >= 0; b--)
     for (i = bhead[b]; i >= 0; i = bnext[i])
-      FillFace(i);
+      if (fblk[i] == B_AIR) FillFace(i);
+      else HGLFace(i);
 }
 
 // =============================== SKY / HUD ===============================
@@ -3314,7 +3428,7 @@ U0 DrawSky()
   if (fade > 0.02)
     DrawSkyBody(-dx, -dy, -dz, 6, GpuRgb(228, 232, 240), GpuRgb(150, 158, 176),
                 ToI64(fade * 255.0));
-  HGLSetFog(mcr_fog_col, MC_FOG_START, MC_FOG_SPAN);
+  HGLSetFog(mcr_fog_col);
 }
 
 U0 DrawCrackOverlay()
@@ -3450,7 +3564,8 @@ U0 DrawHud(I64 fps)
   Bool hit;
   U8 *s;
   GpuRect(0, 0, scr_w, 24, GpuRgb(16, 24, 36));
-  s = MStrPrint("HOLYCRAFT FPS %d X %.1f Y %.1f Z %.1f", fps, P.x, P.y, P.z);
+  if (hgl_atlas) s = MStrPrint("HOLYCRAFT A FPS %d X %.1f Y %.1f Z %.1f", fps, P.x, P.y, P.z);
+  else s = MStrPrint("HOLYCRAFT ? FPS %d X %.1f Y %.1f Z %.1f", fps, P.x, P.y, P.z);
   GpuText(s, 6, 5, GpuRgb(255, 255, 255), 2);
   Free(s);
   if (P.flying) GpuText("FLYING", 6, 28, GpuRgb(255, 213, 79), 2);
@@ -3661,8 +3776,10 @@ U0 HolyCraft()
   stride = gpu_stride;
   scr_w = gpu_w;
   scr_h = gpu_h;
-  HGLInit(db, gpu_w, gpu_h, gpu_stride);
+  HGLInit(db, gpu_w, gpu_h, gpu_stride, MC_FOG_START, MC_FOG_SPAN);
   HGLSetProjection(gpu_focal);
+  HGLLoadAtlas;
+
   t0 = NowSecs();  fps_t = t0;  phys_acc = 0.0;
   day_time = 0.02;                       // just after dawn
   fps = 0;  frames = 0;  quit = FALSE;

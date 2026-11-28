@@ -45,6 +45,22 @@ d[off:off+len(game)] = game
 pad = (-len(game)) % 512
 d[off+len(game):off+len(game)+pad] = b'\x00' * pad
 
+# ---- optional HolyGL texture atlas (ATLAS.BIN), right after the game ----
+ATLAS = os.path.join(ROOT, 'atlas.bin')
+atlas_clus = 0
+atlas_len = 0
+if os.path.exists(ATLAS):
+    atlas = open(ATLAS, 'rb').read()
+    atlas_off = off + ((len(game) + 511) // 512) * 512
+    atlas_blocks = (len(atlas) + 511) // 512
+    assert atlas_blocks + blocks_needed < log_size // 512, "not enough room for atlas"
+    d[atlas_off:atlas_off+len(atlas)] = atlas
+    pad2 = (-len(atlas)) % 512
+    d[atlas_off+len(atlas):atlas_off+len(atlas)+pad2] = b'\x00' * pad2
+    atlas_clus = log_clus + ((len(game) + 511) // 512)
+    atlas_len = len(atlas)
+    print(f"embedded atlas.bin: {atlas_len} bytes at clus={atlas_clus}")
+
 # ---- add root dir entry ----
 root_off = rs.root_clus * 512
 # find first zero-name slot after the used entries
@@ -70,6 +86,46 @@ ent += struct.pack('<QQ', log_clus, len(game))
 ent += dt
 assert len(ent) == 64
 d[slot_off:slot_off+64] = ent
+# The kernel's dir walk relies on a zero-name terminator: never leave the
+# root dir without one (root dir here is exactly 24 slots of 64 bytes).
+free_after = 0
+for k in range(0, 1536, 64):
+    b = d[root_off+k:root_off+k+64]
+    nm = b[2:40].split(b'\x00')[0]
+    if not nm:
+        free_after += 1
+assert free_after >= 1, "root dir full: kernel walk needs a zero terminator"
+
+# ---- atlas entry (ATLAS.BIN), if embedded ----
+if atlas_clus:
+    # The root dir is full after MCRAFT.HC; a second root entry would leave
+    # no zero terminator and the kernel's dir walk runs off the end of the
+    # root dir -> double fault at boot.  Park ATLAS.BIN in ::/Downloads.
+    dl_clus = None
+    for k in range(0, 1536, 64):
+        b = d[root_off+k:root_off+k+64]
+        if b[2:40].split(b'\x00')[0] == b'Downloads':
+            dl_clus = struct.unpack('<Q', b[40:48])[0]
+            dl_size = struct.unpack('<Q', b[48:56])[0]
+            break
+    assert dl_clus is not None, "Downloads dir not found in root"
+    dl_off = dl_clus * 512
+    slot2 = None
+    free2 = 0
+    for k in range(0, dl_size, 64):
+        b = d[dl_off+k:dl_off+k+64]
+        nm = b[2:40].split(b'\x00')[0]
+        if not nm:
+            if slot2 is None:
+                slot2 = dl_off + k
+            free2 += 1
+    assert slot2 is not None and free2 >= 2, "Downloads needs 2 free slots"
+    ent2 = struct.pack('<H', 0x0C00)
+    ent2 += b'ATLAS.BIN'.ljust(38, b'\x00')
+    ent2 += struct.pack('<QQ', atlas_clus, atlas_len)
+    ent2 += dt
+    d[slot2:slot2+64] = ent2
+    print(f"ATLAS.BIN entry in ::/Downloads at {slot2:#x}")
 
 # ---- patch Once.HC.Z (root copy is the one that runs on live CD) ----
 LAUNCHER = b'''//HolyCraft launcher: runs in the first terminal at boot.
@@ -117,3 +173,6 @@ back = rs2.read('MCRAFT.HC')
 print("read-back MCRAFT.HC:", len(back), "bytes, match:", back == game)
 back2 = rs2.read('Demo/AcctExample/Once.HC.Z')
 print("read-back Once.HC.Z:", len(back2), "bytes, match:", back2 == LAUNCHER)
+if atlas_clus:
+    back3 = rs2.read('Downloads/ATLAS.BIN')
+    print("read-back Downloads/ATLAS.BIN:", len(back3), "bytes, match:", back3 == atlas)
