@@ -9,16 +9,38 @@ from the same source but renders into an RGB back buffer and presents it through
 one of two backends. QEMU's Bochs VBE gives 800x600x32 RGB with smooth block
 colors, shaded faces and a gradient sky; without that controller it falls back
 to TempleOS's native 640x480/16-color framebuffer instead of showing only a
-text/error screen. The shipped `TempleOS-HolyCraft.ISO` boots straight into the
-16-color game from the live CD — no typing, no mounting, no second disk
-required. For the layered build, boot `TempleOS-HolyCraft-GPU.ISO` instead.
+text/error screen. Build the bootable CDs yourself with
+`scripts/patch_iso.py` (the ISOs are build artifacts and not committed):
+`TempleOS-HolyCraft.ISO` boots the 16-color game from the live CD — no typing,
+no mounting, no second disk required; `TempleOS-HolyCraft-GPU.ISO` boots the
+layered build.
+
+## Real Minecraft textures
+
+The GPU build renders true-color block textures from a 128x128 atlas. The
+committed `atlas_fallback.bin` contains original procedural tiles in the
+Minecraft style. To play with the real thing, build a local atlas from the
+client jar of a Minecraft version **you own** (never redistributed here):
+
+```sh
+python3 scripts/make_atlas_from_minecraft.py \
+  ~/.local/share/PrismLauncher/libraries/com/mojang/minecraft/26.3/minecraft-26.3-client.jar
+```
+
+This writes the gitignored `atlas.bin`, which `scripts/patch_iso.py`
+embeds automatically (falling back to `atlas_fallback.bin` when absent).
+Works with `HOLYCRAFT_HGL=1` builds; water uses frame 0 of its animation
+strip, grass and leaves get the plains-biome tints.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `TempleOS-HolyCraft.ISO` | Bootable TempleOS CD that auto-launches HolyCraft |
-| `TempleOS-HolyCraft-GPU.ISO` | Bootable CD with the graphical-layer build (VBE RGB or 16-color fallback) |
+| `TempleOS-HolyCraft.ISO` | Bootable 16-color CD (build artifact, not committed) |
+| `TempleOS-HolyCraft-GPU.ISO` | Bootable layered-build CD (build artifact, not committed) |
+| `atlas_fallback.bin` | Committed procedural texture atlas (real-texture `atlas.bin` is built locally, see below) |
+| `scripts/make_atlas.py` | Generates the procedural texture atlas |
+| `scripts/make_atlas_from_minecraft.py` | Builds the atlas from real block textures in a Minecraft client jar you own |
 | `TempleOS.ISO` | Pristine upstream TempleOS CD (rebuild input) |
 | `src/MCRAFT.HC` | Complete HolyC game source |
 | `src/JVM.HC`, `scripts/build_jvm_demo.py`, `src/java/` | HolyJVM: a Java bytecode interpreter for TempleOS + the javac demo build |
@@ -27,7 +49,7 @@ required. For the layered build, boot `TempleOS-HolyCraft-GPU.ISO` instead.
 | `scripts/patch_iso.py` | Repacks the game into the ISO and patches the boot launcher |
 | `scripts/redsea.py`, `scripts/tosz_compress.py` | RedSea filesystem reader + Terry's LZW codec used by `scripts/patch_iso.py` |
 | `scripts/runtest.py`, `scripts/qctl.py` | Headless-QEMU boot/screenshot/input helpers |
-| `TempleOS-HolyCraft-DEV.ISO` | Dev ISO: boots into a supervisor that hot-reloads `MCRAFT.HC` from `fat.img` |
+| `TempleOS-HolyCraft-DEV.ISO` | Dev ISO (build artifact, not committed): supervisor hot-reloading `MCRAFT.HC` from `fat.img` |
 | `scripts/build_dev_iso.py`, `scripts/devbridge.py` | Build the dev ISO and run the hot-reload loop |
 | `scripts/holyc_lint.py`, `scripts/glyph_ocr.py`, `holyc_font.json` | HolyC static checks + exact-glyph HUD reader |
 | `tos/` | Extracted TempleOS headers/sources used by the linter |

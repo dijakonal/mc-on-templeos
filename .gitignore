@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 *.ppm
 fat.img
+atlas.bin
+atlas_preview.png
+TempleOS-HolyCraft*.ISO

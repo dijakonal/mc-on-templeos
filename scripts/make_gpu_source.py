@@ -1158,11 +1158,11 @@ def main():
                         '    cx[i] = wx * cam_rx + wy * cam_ry + wz * cam_rz;',
                      '    wz = bz + corn_z[cidx] - cam_ez;\n'
                         '    if (dir == D_POSX || dir == D_NEGX) {\n'
-                        '      ou[i] = corn_z[cidx] * 4096;  ov[i] = corn_y[cidx] * 4096;\n'
+                        '      ou[i] = corn_z[cidx] * 4096;  ov[i] = (1 - corn_y[cidx]) * 4096;\n'
                         '    } else if (dir == D_POSY || dir == D_NEGY) {\n'
                         '      ou[i] = corn_x[cidx] * 4096;  ov[i] = corn_z[cidx] * 4096;\n'
                         '    } else {\n'
-                        '      ou[i] = corn_x[cidx] * 4096;  ov[i] = corn_y[cidx] * 4096;\n'
+                        '      ou[i] = corn_x[cidx] * 4096;  ov[i] = (1 - corn_y[cidx]) * 4096;\n'
                         '    }\n'
                         '    cx[i] = wx * cam_rx + wy * cam_ry + wz * cam_rz;', 'corner uvs')
     s = replace_once(s, '      ox[nv] = cx[i]; oy[nv] = cy[i]; oz[nv] = cz[i]; nv++;',

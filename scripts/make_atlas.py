@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the HolyGL true-color texture atlas (atlas.bin).
+"""Generate the HolyGL true-color texture atlas (atlas_fallback.bin).
 
 128x128 RGBA, 8x8 tiles of 16x16.  Tile index = blk*3 + variant
 (variant 0=top, 1=side, 2=bottom), plus a cloud tile at index 42.
@@ -263,7 +263,7 @@ BLOCKS = {
 }
 
 if __name__ == "__main__":
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "atlas.bin")
+    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "atlas_fallback.bin")
     atlas = make_atlas()
     open(os.path.abspath(out), "wb").write(atlas)
-    print("wrote atlas.bin: %d bytes (%d tiles)" % (len(atlas), TILES))
+    print("wrote atlas_fallback.bin: %d bytes (%d tiles)" % (len(atlas), TILES))

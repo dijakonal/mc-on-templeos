@@ -2804,11 +2804,11 @@ Bool EmitFace(I64 bx, I64 by, I64 bz, I64 dir)
     wy = by + corn_y[cidx] - cam_ey;
     wz = bz + corn_z[cidx] - cam_ez;
     if (dir == D_POSX || dir == D_NEGX) {
-      ou[i] = corn_z[cidx] * 4096;  ov[i] = corn_y[cidx] * 4096;
+      ou[i] = corn_z[cidx] * 4096;  ov[i] = (1 - corn_y[cidx]) * 4096;
     } else if (dir == D_POSY || dir == D_NEGY) {
       ou[i] = corn_x[cidx] * 4096;  ov[i] = corn_z[cidx] * 4096;
     } else {
-      ou[i] = corn_x[cidx] * 4096;  ov[i] = corn_y[cidx] * 4096;
+      ou[i] = corn_x[cidx] * 4096;  ov[i] = (1 - corn_y[cidx]) * 4096;
     }
     cx[i] = wx * cam_rx + wy * cam_ry + wz * cam_rz;
     cy[i] = wx * cam_ux + wy * cam_uy + wz * cam_uz;

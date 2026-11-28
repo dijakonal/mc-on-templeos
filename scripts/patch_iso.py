@@ -46,7 +46,11 @@ pad = (-len(game)) % 512
 d[off+len(game):off+len(game)+pad] = b'\x00' * pad
 
 # ---- optional HolyGL texture atlas (ATLAS.BIN), right after the game ----
+# atlas.bin = real Minecraft textures from the user's own jar (local,
+# gitignored); atlas_fallback.bin = the committed procedural tiles.
 ATLAS = os.path.join(ROOT, 'atlas.bin')
+if not os.path.exists(ATLAS):
+    ATLAS = os.path.join(ROOT, 'atlas_fallback.bin')
 atlas_clus = 0
 atlas_len = 0
 if os.path.exists(ATLAS):
