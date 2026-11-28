@@ -1195,11 +1195,14 @@ def main():
                      'emit face vars k')
     s = replace_once(s, '  fdepth[fi]  = depth;\n  fcount++;\n  return TRUE;',
 '''  fdepth[fi]  = depth;
+  // HolyGL atlas tile: tile = (blk-1)*3 + variant (0 top, 1 side, 2
+  // bottom; air has no tiles).  HGLFace derives both the 16x16 origin
+  // and the 8x8 mip origin from this index.
   j = 1;
   if (dir == D_POSY) j = 0;
   if (dir == D_NEGY) j = 2;
-  k = blk * 3 + j;
-  hgl_texb[fi] = (k & 7) * 16 + (k >> 3) * ATLAS_W;
+  k = (blk - 1) * 3 + j;
+  hgl_texb[fi] = k;
   hgl_nv[fi] = nv;
   for (i = 0; i < nv; i++) {
     hgl_ex[fi * 5 + i] = ox[i];

@@ -15,8 +15,8 @@ import struct
 
 ATLAS_W = 128
 TILE = 16
-TILES = 64
-CLOUD_TILE = 42
+TILES = 42
+CLOUD_TILE = 39
 
 
 def lerp(c1, c2, t):
@@ -224,16 +224,16 @@ def make_atlas():
 
     top = {1: tile_grass_top(rng), 5: tile_water(rng), 6: tile_wood_top(rng), 8: tile_snow(rng)}
     for blk, (name, base, shade) in BLOCKS.items():
-        put(blk * 3 + 0, top.get(blk, tile_generic(rng, base, shade)))
+        put((blk - 1) * 3 + 0, top.get(blk, tile_generic(rng, base, shade)))
         side = {1: tile_grass_side(rng), 4: tile_sand(rng), 5: tile_water(rng),
                 6: tile_wood_side(rng), 7: tile_leaves(rng), 10: tile_gravel(rng),
                 11: tile_ore(rng, (30, 30, 30), 20), 12: tile_ore(rng, (216, 175, 147), 25),
                 13: tile_cobble(rng)}
-        put(blk * 3 + 1, side.get(blk, tile_dirt(rng) if blk == 2 else
+        put((blk - 1) * 3 + 1, side.get(blk, tile_dirt(rng) if blk == 2 else
                                   tile_stone(rng) if blk == 3 else
                                   tile_generic(rng, base, shade)))
         bot = {1: tile_dirt(rng), 5: tile_water(rng), 6: tile_wood_top(rng)}
-        put(blk * 3 + 2, bot.get(blk, tile_generic(rng, base, shade)))
+        put((blk - 1) * 3 + 2, bot.get(blk, tile_generic(rng, base, shade)))
     put(CLOUD_TILE, tile_cloud(rng))
 
     for t in range(TILES):

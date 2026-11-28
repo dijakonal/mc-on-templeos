@@ -43,6 +43,9 @@ I64 hgl_alpha;                         // face alpha (fallback path)
 I64 hgl_fogt;                          // face fog amount 0..255
 I64 *hgl_cur_uu;                       // per-vertex U (4096-fixed), current face
 I64 *hgl_cur_vv;                       // per-vertex V (4096-fixed), current face
+U32 *hgl_mip;                          // 8x8 box-filtered mip of every tile
+U32 *hgl_mip_p;                        // current face's tile in the mip bank
+I64 hgl_shift;                         // UV fixed-point shift: 8 main, 9 mip
 
 // Zero the z-buffer.  MemSet on TempleOS; plain loop on the hcc bench.
 U0 HGLClearZ()
@@ -76,6 +79,9 @@ U0 HGLInit(U32 *fb, I64 w, I64 h, I64 stride, F64 start, F64 span)
   hgl_fog_lut = MAlloc(65536);
   hgl_inv = MAlloc(65537 * 4);
   hgl_atlas = 0;                       // until HGLLoadAtlas succeeds
+  hgl_mip = 0;
+  hgl_mip_p = 0;
+  hgl_shift = 8;
   hgl_atlas_p = 0;
   hgl_atlas_stride = 16;
   hgl_alpha = 255;
@@ -110,10 +116,12 @@ U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez)
   I64 tul, tur, tvl, tvr, twl, twr, tu, tv, ww, du, dv, dw;
   I64 izq, inv, upx, upy, tx, ty, fb, a;
   U32 ccol;
-  F64 miny, maxy;
+  F64 miny, maxy, minsx, maxsx;
   if (nv < 3) return;
   miny = 1e30;
   maxy = -1e30;
+  minsx = 1e30;
+  maxsx = -1e30;
   for (i = 0; i < nv; i++) {
     // NaN-safe guard: NaN fails both >= and <=, negatives and near-zero
     // eye depths are garbage that caused wild jumps through the
@@ -126,9 +134,21 @@ U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez)
     B[i]  = hgl_cur_vv[i] * W[i];       // v * 4096 / z
     if (sy[i] < miny) miny = sy[i];
     if (sy[i] > maxy) maxy = sy[i];
+    if (sx[i] < minsx) minsx = sx[i];
+    if (sx[i] > maxsx) maxsx = sx[i];
   }
   y0 = IClamp(ToI64(Ceil(miny)), 0, hgl_h - 1);
   y1 = IClamp(ToI64(Floor(maxy)), 0, hgl_h - 1);
+  // Far or grazing faces minify the texture heavily; point sampling
+  // them turns into noise, so switch to the 8x8 box-filtered mip bank
+  // (the software stand-in for MC's mipmaps).  Threshold: projected
+  // face area in pixels; below it a texel is under ~1.4px on screen.
+  if (hgl_atlas_p && hgl_mip_p &&
+      (maxsx - minsx) * (maxy - miny) < 512.0) {
+    hgl_atlas_p = hgl_mip_p;
+    hgl_atlas_stride = 8;
+    hgl_shift = 9;
+  }
   for (y = y0; y <= y1; y++) {
     xl = 1e30;  xr = -1e30;
     Al = 0;  Bl = 0;  Wl = 1;
@@ -184,8 +204,13 @@ U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez)
             inv = hgl_inv[izq];
             upx = (tu * inv) >> 46;
             upy = (tv * inv) >> 46;
-            tx = (upx >> 8) & 15;
-            ty = (upy >> 8) & 15;
+            // Clamp to the tile: fixed-point overshoot at face edges
+            // must wrap to the SAME texel, not to the opposite side of
+            // the tile (masking made rim texels drip down dirt faces).
+            tx = upx >> hgl_shift;
+            if (tx >= hgl_atlas_stride) tx = hgl_atlas_stride - 1;
+            ty = upy >> hgl_shift;
+            if (ty >= hgl_atlas_stride) ty = hgl_atlas_stride - 1;
             if (hgl_atlas_p) {
               ccol = hgl_atlas_p[ty * hgl_atlas_stride + tx];
               a = (ccol >> 24) & 255;
@@ -218,9 +243,9 @@ U0 HGLRaster(I64 nv, F64 *ex, F64 *ey, F64 *ez)
 // GpuScale-darkened versions with the alpha byte preserved.
 U0 HGLLoadAtlas()
 {
-  I64 sz = 0, l, k, pct;
+  I64 sz = 0, l, k, pct, t, mx, my, x, y, r, g, b, a;
   U8 *raw;
-  U32 p;
+  U32 p, q2, *src, *dst;
   if (!FileFind("::/Downloads/ATLAS.BIN")) {
     hgl_atlas = 0;
     return;
@@ -233,6 +258,28 @@ U0 HGLLoadAtlas()
   hgl_atlas = MAlloc(65536 * 16);
   MemCpy(hgl_atlas + 16384 * 15, raw, 65536);
   Free(raw);
+  // Build a 2x2 box-filtered 8x8 mip of every tile, per light copy, so
+  // distant and grazing faces sample averaged texels instead of
+  // point-sampled noise (the software stand-in for MC's mipmaps).
+  hgl_mip = MAlloc(16 * 48 * 64 * 4);
+  for (l = 0; l < 16; l++)
+    for (t = 0; t < 48; t++)
+      for (my = 0; my < 8; my++)
+        for (mx = 0; mx < 8; mx++) {
+          src = hgl_atlas + l * 16384 + (t & 7) * 16 + (t >> 3) * 128;
+          dst = hgl_mip + l * 3072 + t * 64;
+          r = 0;  g = 0;  b = 0;  a = 0;
+          for (y = 0; y < 2; y++)
+            for (x = 0; x < 2; x++) {
+              q2 = src[(my * 2 + y) * 128 + mx * 2 + x];
+              r += (q2 >> 16) & 255;
+              g += (q2 >> 8) & 255;
+              b += q2 & 255;
+              a += (q2 >> 24) & 255;
+            }
+          dst[my * 8 + mx] = (((r + 2) >> 2) << 16) | (((g + 2) >> 2) << 8)
+                           | ((b + 2) >> 2) | (((a + 2) >> 2) << 24);
+        }
   for (l = 0; l < 15; l++) {
     pct = ToI64((l + 1) * 100.0 / 16.0);
     for (k = 0; k < 16384; k++) {
@@ -249,7 +296,7 @@ U0 HGLLoadAtlas()
 // otherwise it falls back to the classic 16-entry shade-ramp tiles.
 U0 HGLFace(I64 fi)
 {
-  I64 nv, i, lightidx;
+  I64 nv, i, lightidx, k;
   F64 ex[5], ey[5], ez[5], shade[6];
   I64 uu[5], vv[5];                      // UVs are 4096-fixed I64s; F64
   nv = hgl_nv[fi];                       // locals here bit-mangled them
@@ -278,14 +325,19 @@ U0 HGLFace(I64 fi)
     lightidx = ToI64(15.0 * (0.35 + 0.65 * day_light) * shade[fdir[fi]]
                      + 0.5);
     lightidx = IClamp(lightidx, 0, 15);
-    hgl_atlas_p = hgl_atlas + lightidx * 16384 + hgl_texb[fi];
+    k = hgl_texb[fi];                  // tile index
+    hgl_atlas_p = hgl_atlas + lightidx * 16384
+                + (k & 7) * 16 + (k >> 3) * ATLAS_W;
     hgl_atlas_stride = ATLAS_W;
+    hgl_shift = 8;
+    hgl_mip_p = hgl_mip + lightidx * 3072 + k * 64;
     hgl_alpha = 255;
   } else {
     // No atlas: classic shade-ramp tiles.  hgl_texb holds atlas tile
     // origins, so recompute the gt_tex offset from the block and face.
     hgl_atlas_p = 0;
     hgl_atlas_stride = 16;
+    hgl_shift = 8;
     hgl_texels = gt_tex + (fblk[fi] * 6 + fdir[fi]) * 256;
     hgl_alpha = falpha[fi];
   }

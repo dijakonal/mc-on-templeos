@@ -109,7 +109,7 @@ def main():
     used = []
     for blk, faces in sorted(BLOCKS.items()):
         for variant, (base, tint) in enumerate(faces):
-            tile = blk * 3 + variant
+            tile = (blk - 1) * 3 + variant   # dense: air has no tiles
             tx0 = (tile & 7) * 16
             ty0 = (tile >> 3) * 16
             data = tile_bytes(z, base, tint)
