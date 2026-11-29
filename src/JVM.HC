@@ -1,43 +1,55 @@
-// HolyJVM v0.1 — a Java bytecode interpreter for TempleOS.
+// HolyJVM v0.2 — a Java bytecode interpreter for TempleOS.
 //
-// Parses real javac-compiled .class files (embedded below as bytes) and
-// executes the JVM instruction set with an explicit call-frame stack.
-// Scope v0.1: int arithmetic, static fields, int/boolean arrays, static
-// method calls with recursion, Hos.print/println builtins.  No objects,
-// longs, or verifier — this is proof that Java bytecode runs natively on
-// TempleOS, not a HotSpot.
+// v0.2 scope: multiple classes, objects with fields and virtual dispatch,
+// strings and StringBuilder as interpreter natives, longs, tableswitch,
+// lookupswitch, wide, checkcast/instanceof, an output capture buffer, and
+// real Java library classes (java/util/ArrayList) that run as Java code.
+// Still no floats/doubles, no exceptions, no verifier.
 
-#define JVM_CP_MAX     512
-#define JVM_M_MAX      32
-#define JVM_SF_MAX     32
-#define JVM_FRAMES     64
-#define JVM_STACK      8192
-#define JVM_STEPLIMIT  500000000
+#define JVM_CLASSES     16
+#define JVM_CP_MAX     768
+#define JVM_M_MAX      128
+#define JVM_SF_MAX      64
+#define JVM_FRAMES      96
+#define JVM_STACK    262144
+#define JVM_STEPLIMIT  800000000
+
+// heap object tags: a heap pointer's first slot identifies its kind
+#define JVM_ARR_MAGIC   0x4A415252
+#define JVM_OBJ_MAGIC   0x4A4F424A
+#define JVM_SB_MAGIC    0x4A534220
+#define JVM_PS_MAGIC    0x4A505354
 
 U8  *kbuf;
 I64  klen;
+I64  kofs;                             // parse offset into kbuf
 
-I64  cp_count;
-I64  cp_tag[JVM_CP_MAX];
-U8  *cp_str[JVM_CP_MAX];               // Utf8 text
-I64  cp_num[JVM_CP_MAX];               // Integer / Long payload
-I64  cp_a[JVM_CP_MAX];                 // Class: name idx; Refs: class idx; NAT: name idx; String: utf8 idx
-I64  cp_b[JVM_CP_MAX];                 // Refs: NAT idx; NAT: desc idx
-
-I64  m_count;
-I64  m_name[JVM_M_MAX];                // utf8 idx
-I64  m_desc[JVM_M_MAX];                // utf8 idx
-U8  *m_code[JVM_M_MAX];
-I64  m_clen[JVM_M_MAX];
-I64  m_maxl[JVM_M_MAX];
-I64  m_maxs[JVM_M_MAX];
-
-I64  sf_count;
-U8  *sf_name[JVM_SF_MAX];
-I64  sf_val[JVM_SF_MAX];
+I64  cls_count;
+U8  *cls_name[JVM_CLASSES];
+U8  *cls_super_name[JVM_CLASSES];
+I64  cls_super[JVM_CLASSES];                   // class idx or -1
+I64  cls_cp_n[JVM_CLASSES];
+I64  cls_cp_tag[JVM_CLASSES][JVM_CP_MAX];
+U8  *cls_cp_str[JVM_CLASSES][JVM_CP_MAX];
+I64  cls_cp_num[JVM_CLASSES][JVM_CP_MAX];
+I64  cls_cp_a[JVM_CLASSES][JVM_CP_MAX];
+I64  cls_cp_b[JVM_CLASSES][JVM_CP_MAX];
+I64  cls_m_n[JVM_CLASSES];
+I64  cls_m_name[JVM_CLASSES][JVM_M_MAX];
+I64  cls_m_desc[JVM_CLASSES][JVM_M_MAX];
+U8  *cls_m_code[JVM_CLASSES][JVM_M_MAX];
+I64  cls_m_clen[JVM_CLASSES][JVM_M_MAX];
+I64  cls_m_maxl[JVM_CLASSES][JVM_M_MAX];
+I64  cls_sf_n[JVM_CLASSES];
+U8  *cls_sf_name[JVM_CLASSES][JVM_SF_MAX];
+I64  cls_sf_val[JVM_CLASSES][JVM_SF_MAX];
+I64  cls_fld_n[JVM_CLASSES];                   // own instance fields
+U8  *cls_fld_name[JVM_CLASSES][JVM_SF_MAX];
+I64  cls_inh_done[JVM_CLASSES];
+I64  cls_inh[JVM_CLASSES];                     // inherited field slots
 
 // interpreter state
-I64  jvm_dbg;
+I64  ex_cc;                                    // current class (CP owner)
 U8  *ex_code;
 I64  ex_clen;
 I64  ex_pc;
@@ -52,133 +64,167 @@ I64  c_pc[JVM_FRAMES];
 I64  c_sp[JVM_FRAMES];
 I64  c_nloc[JVM_FRAMES];
 I64 *c_loc[JVM_FRAMES];
+I64  c_cc[JVM_FRAMES];
 I64  jvm_steps;
 
-// Backend-agnostic output: hcc has no Print, TempleOS has no printf.
+// captured program output (also echoed to the terminal)
+U8  jout[262144];
+I64 jout_n;
+
+U0 JOutCh(U8 c)
+{
+  if (jout_n < 262100) {
+    jout[jout_n++] = c;
+    jout[jout_n] = 0;
+  }
+}
+
+U0 JOutStr(U8 *s)
+{
+  while (*s) {
+    JOutCh(*s);
+    s++;
+  }
+}
+
+U0 JOutInt(I64 v)
+{
+  // no U8 local arrays: TempleOS's compiler mishandles them in calls
+  if (v < 0) {
+    JOutCh('-');
+    v = -v;
+  }
+  if (v >= 10) JOutInt(v / 10);
+  JOutCh('0' + v % 10);
+}
+
 #ifdef __HCC__
 U0 DbgStrLn(U8 *s) { printf("%s\n", s); }
-U0 Dbg2(U8 *a, U8 *b) { printf("%s.%s\n", a, b); }
-U0 DbgInt(I64 v) { printf("%d", v); }
-U0 DbgResult(I64 v) { printf("HolyJVM: run() returned %d\n", v); }
-U0 DbgErr2(U8 *a, U8 *b) { printf("HolyJVM: method not found: %s.%s\n", a, b); }
+U0 DbgInt(I64 v) { JOutInt(v); printf("%d", v); }
 U0 DbgErr1(U8 *s) { printf("HolyJVM: %s\n", s); }
 #else
 U0 DbgStrLn(U8 *s) { Print("%s\n", s); }
-U0 Dbg2(U8 *a, U8 *b) { Print("%s.%s\n", a, b); }
-U0 DbgInt(I64 v) { Print("%d", v); }
-U0 DbgResult(I64 v) { Print("HolyJVM: run() returned %d\n", v); }
-U0 DbgErr2(U8 *a, U8 *b) { Print("HolyJVM: method not found: %s.%s\n", a, b); }
+U0 DbgInt(I64 v) { JOutInt(v); }
 U0 DbgErr1(U8 *s) { Print("HolyJVM: %s\n", s); }
 #endif
 
-I64 RdU1(I64 i)
-{
-  return kbuf[i];
-}
-
-I64 RdU2(I64 i)
-{
-  return (kbuf[i] << 8) | kbuf[i + 1];
-}
-
+I64 RdU1(I64 i) { return kbuf[kofs + i]; }
+I64 RdU2(I64 i) { return (kbuf[kofs + i] << 8) | kbuf[kofs + i + 1]; }
 I64 RdU4(I64 i)
 {
-  return (kbuf[i] << 24) | (kbuf[i + 1] << 16) | (kbuf[i + 2] << 8) | kbuf[i + 3];
+  return (kbuf[kofs + i] << 24) | (kbuf[kofs + i + 1] << 16)
+       | (kbuf[kofs + i + 2] << 8) | kbuf[kofs + i + 3];
 }
 
 // JVM ints are 32-bit: sign-extend after arithmetic.
-I64 S32(I64 x)
-{
-  return (x << 32) >> 32;
-}
+I64 S32(I64 x) { return (x << 32) >> 32; }
 
-U8 *CpUtf8(I64 i)
+U8 *CpUtf8(I64 c, I64 i)
 {
-  if (i >= 1 && i < cp_count && cp_tag[i] == 1) return cp_str[i];
+  if (i >= 1 && i < cls_cp_n[c] && cls_cp_tag[c][i] == 1) return cls_cp_str[c][i];
   return "";
 }
 
-U0 ParseClass()
+I64 ClsFind(U8 *name)
 {
-  I64 i, tag, len, n, mi, ai, di, alen, an2, al2, acnt2, k2, k3, codelen, acc2, namei, desci, cnt;
+  I64 i;
+  for (i = 0; i < cls_count; i++)
+    if (StrCmp(cls_name[i], name) == 0) return i;
+  return -1;
+}
+
+U0 ParseClass(I64 idx)
+{
+  I64 i, tag, len, n, mi, ai, di, alen, an2, al2, acnt2, k2, k3, codelen,
+      acc2, namei, desci, cnt, thisi, supi;
   U8 *keep;
-  i = 8;                                // magic + version
-  cp_count = RdU2(i);
+  i = 8;                                        // magic + version
+  cls_cp_n[idx] = RdU2(i);
   i += 2;
-  for (n = 1; n < cp_count; n++) {
+  for (n = 1; n < cls_cp_n[idx]; n++) {
     tag = RdU1(i);
     i += 1;
-    cp_tag[n] = tag;
-    if (tag == 1) {                     // Utf8
+    cls_cp_tag[idx][n] = tag;
+    if (tag == 1) {                             // Utf8
       len = RdU2(i);
       i += 2;
-      cp_str[n] = MAlloc(len + 1);
-      for (mi = 0; mi < len; mi++) cp_str[n][mi] = kbuf[i + mi];
-      cp_str[n][len] = 0;
+      cls_cp_str[idx][n] = MAlloc(len + 1);
+      for (mi = 0; mi < len; mi++)
+        cls_cp_str[idx][n][mi] = kbuf[kofs + i + mi];
+      cls_cp_str[idx][n][len] = 0;
       i += len;
-    } else if (tag == 3) {              // Integer
-      cp_num[n] = RdU4(i);
+    } else if (tag == 3) {                      // Integer
+      cls_cp_num[idx][n] = RdU4(i);
       i += 4;
-    } else if (tag == 4) {              // Float (kept raw)
-      cp_num[n] = RdU4(i);
+    } else if (tag == 4) {                      // Float (kept raw)
+      cls_cp_num[idx][n] = RdU4(i);
       i += 4;
-    } else if (tag == 5) {              // Long (occupies two CP slots)
-      cp_num[n] = RdU4(i) << 32 | RdU4(i + 4);
+    } else if (tag == 5) {                      // Long (two CP slots)
+      cls_cp_num[idx][n] = RdU4(i) << 32 | RdU4(i + 4);
       i += 8;
       n++;
-    } else if (tag == 6) {              // Double (occupies two CP slots)
-      cp_num[n] = RdU4(i) << 32 | RdU4(i + 4);
+    } else if (tag == 6) {                      // Double (two CP slots)
+      cls_cp_num[idx][n] = RdU4(i) << 32 | RdU4(i + 4);
       i += 8;
       n++;
-    } else if (tag == 7) {              // Class
-      cp_a[n] = RdU2(i);
+    } else if (tag == 7) {                      // Class
+      cls_cp_a[idx][n] = RdU2(i);
       i += 2;
-    } else if (tag == 8) {              // String (utf8 index, resolved lazily)
-      cp_a[n] = RdU2(i);
+    } else if (tag == 8) {                      // String
+      cls_cp_a[idx][n] = RdU2(i);
       i += 2;
-    } else if (tag == 9 || tag == 10 || tag == 11) {  // field/method/iface refs
-      cp_a[n] = RdU2(i);
-      cp_b[n] = RdU2(i + 2);
+    } else if (tag == 9 || tag == 10 || tag == 11) {  // field/method/iface
+      cls_cp_a[idx][n] = RdU2(i);
+      cls_cp_b[idx][n] = RdU2(i + 2);
       i += 4;
-    } else if (tag == 12) {             // NameAndType
-      cp_a[n] = RdU2(i);
-      cp_b[n] = RdU2(i + 2);
+    } else if (tag == 12) {                     // NameAndType
+      cls_cp_a[idx][n] = RdU2(i);
+      cls_cp_b[idx][n] = RdU2(i + 2);
       i += 4;
-    } else if (tag == 15) {             // MethodHandle
+    } else if (tag == 15) {                     // MethodHandle
       i += 3;
-    } else if (tag == 16) {             // MethodType
+    } else if (tag == 16) {                     // MethodType
       i += 2;
-    } else if (tag == 17 || tag == 18) {// Dynamic / InvokeDynamic
+    } else if (tag == 17 || tag == 18) {        // Dynamic / InvokeDynamic
       i += 4;
-    } else {                            // Module / Package / unknown
+    } else {
       i += 2;
     }
   }
-  i += 2;                               // access flags
-  i += 2;                               // this class
-  i += 2;                               // super class
-  cnt = RdU2(i);                        // interfaces
-  i += 2 + cnt * 2;
-  cnt = RdU2(i);                        // fields
+  i += 2;                                       // access flags
+  thisi = RdU2(i);                              // this class
   i += 2;
-  sf_count = 0;
+  supi = RdU2(i);                               // super class
+  i += 2;
+  cls_name[idx] = CpUtf8(idx, cls_cp_a[idx][thisi]);
+  cls_super_name[idx] = CpUtf8(idx, cls_cp_a[idx][supi]);
+  cnt = RdU2(i);                                // interfaces
+  i += 2 + cnt * 2;
+  cnt = RdU2(i);                                // fields
+  i += 2;
+  cls_sf_n[idx] = 0;
+  cls_fld_n[idx] = 0;
   for (n = 0; n < cnt; n++) {
     acc2 = RdU2(i);
     ai = RdU2(i + 2);
-    i += 6;                             // access + name + desc
+    di = RdU2(i + 4);
+    i += 6;
     alen = RdU2(i);
-    i += 2 + alen;                      // skip field attributes
-    if (acc2 & 0x0008 && sf_count < JVM_SF_MAX) {
-      sf_name[sf_count] = CpUtf8(ai);
-      sf_val[sf_count] = 0;
-      sf_count++;
+    i += 2 + alen;
+    if (acc2 & 0x0008 && cls_sf_n[idx] < JVM_SF_MAX) {   // static
+      cls_sf_name[idx][cls_sf_n[idx]] = CpUtf8(idx, ai);
+      cls_sf_val[idx][cls_sf_n[idx]] = 0;
+      cls_sf_n[idx]++;
+    } else if (cls_fld_n[idx] < JVM_SF_MAX) {            // instance field
+      cls_fld_name[idx][cls_fld_n[idx]] = CpUtf8(idx, ai);
+      cls_fld_n[idx]++;
     }
   }
-  m_count = 0;
-  cnt = RdU2(i);                        // methods
+  cnt = RdU2(i);                                // methods
   i += 2;
-  for (n = 0; n < cnt && m_count < JVM_M_MAX; n++) {
-    acc2  = RdU2(i);
+  cls_m_n[idx] = 0;
+  for (n = 0; n < cnt && cls_m_n[idx] < JVM_M_MAX; n++) {
+    acc2 = RdU2(i);
     namei = RdU2(i + 2);
     desci = RdU2(i + 4);
     i += 6;
@@ -190,55 +236,92 @@ U0 ParseClass()
       an2 = RdU2(i);
       al2 = RdU4(i + 2);
       i += 6;
-      if (StrCmp(CpUtf8(an2), "Code") == 0) {
-        m_maxs[m_count] = RdU2(i);
-        m_maxl[m_count] = RdU2(i + 2);
+      if (StrCmp(CpUtf8(idx, an2), "Code") == 0) {
+        cls_m_maxl[idx][cls_m_n[idx]] = RdU2(i);
         codelen = RdU4(i + 4);
         keep = MAlloc(codelen);
-        for (k3 = 0; k3 < codelen; k3++) keep[k3] = kbuf[i + 8 + k3];
+        for (k3 = 0; k3 < codelen; k3++)
+          keep[k3] = kbuf[kofs + i + 8 + k3];
       }
       i += al2;
     }
     if (keep) {
-      m_name[m_count] = namei;
-      m_desc[m_count] = desci;
-      m_code[m_count] = keep;
-      m_clen[m_count] = codelen;
-      m_count++;
+      cls_m_name[idx][cls_m_n[idx]] = namei;
+      cls_m_desc[idx][cls_m_n[idx]] = desci;
+      cls_m_code[idx][cls_m_n[idx]] = keep;
+      cls_m_clen[idx][cls_m_n[idx]] = codelen;
+      cls_m_n[idx]++;
     }
   }
 }
 
-I64 FindMethod(I64 name_utf, I64 desc_utf)
+// ---- class table post-processing ------------------------------------------
+I64 ClsInh(I64 c)          // inherited field slots (memoized)
+{
+  if (cls_inh_done[c]) return cls_inh[c];
+  cls_inh_done[c] = 1;
+  cls_inh[c] = 0;
+  if (cls_super[c] >= 0)
+    cls_inh[c] = ClsInh(cls_super[c]) + cls_fld_n[cls_super[c]];
+  return cls_inh[c];
+}
+
+U0 ParseAll()
+{
+  I64 i, n, len, cnt;
+  U8 *base;
+  cnt = RdU4(0);
+  i = 4;
+  cls_count = 0;
+  for (n = 0; n < cnt; n++) {
+    kofs = i;
+    len = RdU4(0);
+    kofs = i + 4;                 // the class bytes start after the length
+    ParseClass(cls_count);
+    i += 4 + len;
+    cls_count++;
+  }
+  for (i = 0; i < cls_count; i++) {
+    cls_super[i] = ClsFind(cls_super_name[i]);
+    cls_inh_done[i] = 0;
+    cls_inh[i] = 0;
+  }
+}
+
+I64 FindMethodIn(I64 c, U8 *name, U8 *desc)
 {
   I64 i;
-  for (i = 0; i < m_count; i++)
-    if (m_name[i] == name_utf && m_desc[i] == desc_utf) return i;
+  for (i = 0; i < cls_m_n[c]; i++)
+    if (StrCmp(CpUtf8(c, cls_m_name[c][i]), name) == 0
+        && StrCmp(CpUtf8(c, cls_m_desc[c][i]), desc) == 0) return i;
   return -1;
 }
 
-I64 FindMethodByName(U8 *name, U8 *desc)
+// returns (class << 16) | method idx, or -1
+I64 FindMethodWalk(I64 c, U8 *name, U8 *desc)
 {
-  I64 i;
-  for (i = 0; i < m_count; i++)
-    if (StrCmp(CpUtf8(m_name[i]), name) == 0 && StrCmp(CpUtf8(m_desc[i]), desc) == 0)
-      return i;
+  I64 r;
+  while (c >= 0) {
+    r = FindMethodIn(c, name, desc);
+    if (r >= 0) return r | (c << 16);
+    c = cls_super[c];
+  }
   return -1;
 }
 
-I64 GetStatic(U8 *name)
+I64 GetStaticC(I64 c, U8 *name)
 {
   I64 i;
-  for (i = 0; i < sf_count; i++)
-    if (StrCmp(sf_name[i], name) == 0) return sf_val[i];
+  for (i = 0; i < cls_sf_n[c]; i++)
+    if (StrCmp(cls_sf_name[c][i], name) == 0) return cls_sf_val[c][i];
   return 0;
 }
 
-U0 PutStatic(U8 *name, I64 v)
+U0 PutStaticC(I64 c, U8 *name, I64 v)
 {
   I64 i;
-  for (i = 0; i < sf_count; i++)
-    if (StrCmp(sf_name[i], name) == 0) sf_val[i] = v;
+  for (i = 0; i < cls_sf_n[c]; i++)
+    if (StrCmp(cls_sf_name[c][i], name) == 0) cls_sf_val[c][i] = v;
 }
 
 // number of argument slots a descriptor's parameter list occupies
@@ -266,32 +349,392 @@ I64 NewArray(I64 len)
 {
   I64 *a;
   if (len < 0) len = 0;
-  a = MAlloc((len + 1) * 8);
-  a[0] = len;
+  a = MAlloc((len + 2) * 8);
+  a[0] = JVM_ARR_MAGIC;
+  a[1] = len;
   return a;
 }
 
-I64 RdC2(I64 i)
+I64 NewObj(I64 c)
 {
-  return (ex_code[i] << 8) | ex_code[i + 1];
+  I64 *o, total;
+  ClsInh(c);
+  total = 2 + cls_inh[c] + cls_fld_n[c];
+  // native classes keep their state in the object block itself
+  if (StrCmp(cls_name[c], "java/lang/StringBuilder") == 0) total = 6;
+  o = MAlloc(total * 8);
+  o[0] = JVM_OBJ_MAGIC;
+  o[1] = c;
+  return o;
 }
 
-// Execute method mi.  arg0 is placed in locals[0] (v0.1 carries at most
-// one explicit argument; the demo entrypoint takes none).
-I64 ExecRun(I64 mi, I64 arg0)
+I64 FieldSlot(I64 c, U8 *name)   // absolute slot for an instance field
 {
-  I64 result, op, idx, cval, v, v2, aref, aidx, argn, k;
+  I64 i, r;
+  ClsInh(c);
+  for (i = 0; i < cls_fld_n[c]; i++)
+    if (StrCmp(cls_fld_name[c][i], name) == 0)
+      return 2 + cls_inh[c] + i;
+  if (cls_super[c] >= 0) {
+    r = FieldSlot(cls_super[c], name);
+    if (r >= 0) return r;
+  }
+  return -1;
+}
+
+I64 RdC2(I64 i) { return (ex_code[i] << 8) | ex_code[i + 1]; }
+
+I64 RdI4s(I64 i)   // signed 32-bit from the code stream
+{
+  I64 v = (ex_code[i] << 24) | (ex_code[i + 1] << 16)
+        | (ex_code[i + 2] << 8) | ex_code[i + 3];
+  if (v >= 2147483648) v -= 4294967296;
+  return v;
+}
+
+// ---- natives ---------------------------------------------------------------
+// The interpreter calls NativeCall for references to classes it implements
+// natively (java/lang/String, StringBuilder, Math, System, PrintStream,
+// Object).  Args are taken off ex_stack and results pushed back.
+
+U8 *SBGrow(U8 *sb, I64 add)
+{
+  // sb layout: [SB_MAGIC, cap, len, data]; returns the new sb pointer
+  I64 *s = sb, cap, len, need;
+  U8 *nd;
+  cap = s[1];
+  len = s[2];
+  need = len + add + 1;
+  if (need > cap) {
+    cap = need * 2;
+    nd = MAlloc(cap);
+    MemCpy(nd, s[3], len + 1);
+    s = MAlloc(4 * 8);
+    s[0] = JVM_SB_MAGIC;
+    s[1] = cap;
+    s[2] = len;
+    s[3] = nd;
+  }
+  return s;
+}
+
+U0 SBApp(U8 *sb, U8 *txt)
+{
+  I64 *s = sb, len;
+  U8 *tx = txt(U8 *);
+  if (!tx) tx = "null";
+  len = 0;
+  while (tx[len]) len++;              // inline: don't trust the link order
+  sb = SBGrow(sb, len);
+  s = sb;
+  MemCpy(s[3] + s[2], tx, len + 1);
+  s[2] = s[2] + len;
+}
+
+U0 SBAppInt(U8 *sb, I64 v)
+{
+  U8 *tmp;
+  I64 i = 23, neg;
+  tmp = MAlloc(26);
+  neg = 0;
+  if (v < 0) neg = 1;
+  tmp[i] = 0;
+  if (v == 0) tmp[--i] = '0';
+  while (v != 0) {
+    if (neg) tmp[--i] = '0' - (v % 10);
+    else tmp[--i] = '0' + (v % 10);
+    v /= 10;
+  }
+  if (neg) tmp[--i] = '-';
+  SBApp(sb, tmp + i);
+  Free(tmp);
+}
+
+U0 PSWriteStr(U8 *s) { JOutStr(s); }
+U0 PSWriteInt(I64 v) { JOutInt(v); }
+
+U0 PSWriteObj(I64 o)
+{
+  I64 *op;
+  if (o == 0) { PSWriteStr("null"); return; }
+  op = o;
+  if (op[0] == JVM_SB_MAGIC) { PSWriteStr(op[3]); return; }
+  if (op[0] == JVM_ARR_MAGIC) { PSWriteStr("[array]"); return; }
+  if (op[0] == JVM_OBJ_MAGIC) { PSWriteStr("[object]"); return; }
+  PSWriteStr(o(U8 *));                // a HolyC string
+}
+
+U0 PSWriteVal(I64 v, U8 *desc, I64 argi)
+{
+  // desc: print arg #argi according to the method descriptor
+  U8 t;
+  t = desc[1 + argi];
+  if (t == 'L' || t == '[') { PSWriteObj(v); return; }
+  if (t == 'J') { PSWriteInt(v); return; }
+  if (t == 'C') { JOutCh(v); return; }
+  if (t == 'Z') { if (v) PSWriteStr("true"); else PSWriteStr("false"); return; }
+  PSWriteInt(v);
+}
+
+// handles one native call.  returns TRUE if handled (stack updated).
+I64 NativeCall(U8 *cn, U8 *mn, U8 *desc, I64 is_virtual)
+{
+  I64 argn, sp0, recv, a0, a1, i, r, k2, *op, abase;
+  U8 *s0, *s1, *rs;
+  argn = DescArgs(desc);
+  sp0 = ex_sp - argn - is_virtual;      // the receiver (virtual) sits below
+  abase = sp0 + is_virtual;             // the first explicit argument
+  if (StrCmp(cn, "java/lang/String") == 0) {
+    recv = 0;
+    if (is_virtual) recv = ex_stack[sp0];
+    rs = recv(U8 *);
+    if (StrCmp(mn, "length") == 0) {
+      ex_sp = sp0;
+      ex_stack[ex_sp++] = StrLen(recv);
+      return TRUE;
+    }
+    if (StrCmp(mn, "isEmpty") == 0) {
+      ex_sp = sp0;
+      ex_stack[ex_sp++] = StrLen(recv) == 0;
+      return TRUE;
+    }
+    if (StrCmp(mn, "charAt") == 0) {
+      a0 = ex_stack[abase];
+      ex_sp = sp0;
+      ex_stack[ex_sp++] = rs[a0];
+      return TRUE;
+    }
+    if (StrCmp(mn, "equals") == 0) {
+      a0 = ex_stack[abase];
+      ex_sp = sp0;
+      ex_stack[ex_sp++] = StrCmp(rs, a0(U8 *)) == 0;
+      return TRUE;
+    }
+    if (StrCmp(mn, "hashCode") == 0) {
+      ex_sp = sp0;
+      r = 0;
+      i = 0;
+      while (rs[i]) { r = S32(r * 31 + rs[i]); i++; }
+      ex_stack[ex_sp++] = r;
+      return TRUE;
+    }
+    if (StrCmp(mn, "concat") == 0) {
+      a0 = ex_stack[abase];
+      ex_sp = sp0;
+      s0 = MAlloc(StrLen(rs) + StrLen(a0(U8 *)) + 1);
+      StrCpy(s0, rs);
+      StrCat(s0, a0(U8 *));
+      ex_stack[ex_sp++] = s0;
+      return TRUE;
+    }
+    if (StrCmp(mn, "substring") == 0) {
+      a0 = ex_stack[abase];
+      a1 = StrLen(rs);
+      if (argn == 2) a1 = ex_stack[abase + 1];
+      ex_sp = sp0;
+      s0 = MAlloc(a1 - a0 + 1);
+      for (i = a0; i < a1; i++) s0[i - a0] = rs[i];
+      s0[a1 - a0] = 0;
+      ex_stack[ex_sp++] = s0;
+      return TRUE;
+    }
+    if (StrCmp(mn, "indexOf") == 0) {
+      a0 = ex_stack[abase];
+      ex_sp = sp0;
+      r = -1;
+      i = 0;
+      if (desc[2] == 'I') {              // indexOf(int ch)
+        while (rs[i]) {
+          if (rs[i] == a0) { r = i; break; }
+          i++;
+        }
+      } else {                           // indexOf(String): prefix match
+        s1 = a0(U8 *);
+        while (rs[i]) {
+          k2 = 0;
+          while (s1[k2] && rs[i + k2] == s1[k2]) k2++;
+          if (s1[k2] == 0) { r = i; break; }
+          i++;
+        }
+      }
+      ex_stack[ex_sp++] = r;
+      return TRUE;
+    }
+    if (StrCmp(mn, "toString") == 0) {
+      ex_sp = sp0;
+      ex_stack[ex_sp++] = recv;
+      return TRUE;
+    }
+  }
+  if (StrCmp(cn, "java/lang/StringBuilder") == 0) {
+    if (StrCmp(mn, "<init>") == 0) {
+      // the receiver was allocated by `new` (an OBJ block): convert it
+      op = ex_stack[sp0](I64 *);
+      op[0] = JVM_SB_MAGIC;
+      op[1] = 64;
+      op[2] = 0;
+      s1 = MAlloc(64)(U8 *);
+      s1[0] = 0;
+      op[3] = s1;
+      if (argn == 1 && desc[1] == 'L') SBApp(ex_stack[sp0](U8 *), ex_stack[sp0 + 1](U8 *));
+      if (argn == 1 && desc[1] == 'I') SBAppInt(ex_stack[sp0](U8 *), ex_stack[sp0 + 1]);
+      ex_sp = sp0;
+      return TRUE;
+    }
+    recv = ex_stack[sp0];                // the sb
+    if (StrCmp(mn, "append") == 0) {
+      a0 = ex_stack[abase];
+      if (desc[1] == 'I') SBAppInt(recv, a0);
+      else if (desc[1] == 'J') SBAppInt(recv, a0);
+      else if (desc[1] == 'C') {
+        op = recv(I64 *);
+        s1 = op[3](U8 *);
+        s1[op[2]] = a0;
+        s1[op[2] + 1] = 0;
+        op[2] = op[2] + 1;
+      }
+      else if (desc[1] == 'Z') {
+        if (a0) SBApp(recv, "true");
+        else SBApp(recv, "false");
+      } else if (a0 == 0) SBApp(recv, "null");
+      else SBApp(recv, a0(U8 *));
+      ex_sp = sp0 + 1;
+      ex_stack[ex_sp - 1] = recv;        // append returns this
+      return TRUE;
+    }
+    if (StrCmp(mn, "toString") == 0) {
+      op = recv;
+      ex_sp = sp0;
+      s0 = MAlloc(op[2] + 1);
+      MemCpy(s0, op[3], op[2] + 1);
+      ex_stack[ex_sp++] = s0;
+      return TRUE;
+    }
+    if (StrCmp(mn, "length") == 0) {
+      op = recv;
+      ex_sp = sp0;
+      ex_stack[ex_sp++] = op[2];
+      return TRUE;
+    }
+  }
+  if (StrCmp(cn, "java/lang/Math") == 0) {
+    a0 = ex_stack[sp0 + argn - 1];
+    a1 = ex_stack[sp0 + argn - 2];
+    if (StrCmp(mn, "abs") == 0) {
+      ex_sp = sp0;
+      if (a0 < 0) a0 = -a0;
+      ex_stack[ex_sp++] = a0;
+      return TRUE;
+    }
+    if (StrCmp(mn, "max") == 0) {
+      ex_sp = sp0;
+      if (a1 > a0) a0 = a1;
+      ex_stack[ex_sp++] = a0;
+      return TRUE;
+    }
+    if (StrCmp(mn, "min") == 0) {
+      ex_sp = sp0;
+      if (a1 < a0) a0 = a1;
+      ex_stack[ex_sp++] = a0;
+      return TRUE;
+    }
+  }
+  if (StrCmp(cn, "java/lang/System") == 0) {
+    if (StrCmp(mn, "arraycopy") == 0) {
+      // (src, srcPos, dst, dstPos, len)
+      I64 *darr, *sarr;
+      a0 = ex_stack[sp0 + 4];            // len
+      r = ex_stack[sp0 + 3];             // dstPos
+      darr = ex_stack[sp0 + 2](I64 *);   // dst
+      a1 = ex_stack[sp0 + 1];            // srcPos
+      sarr = ex_stack[sp0](I64 *);       // src
+      ex_sp = sp0;
+      for (k2 = 0; k2 < a0; k2++)
+        darr[r + k2] = sarr[a1 + k2];
+      return TRUE;
+    }
+    if (StrCmp(mn, "currentTimeMillis") == 0 || StrCmp(mn, "nanoTime") == 0) {
+      ex_sp = sp0;
+      ex_stack[ex_sp++] = 0;
+      return TRUE;
+    }
+  }
+  if (StrCmp(cn, "java/lang/Object") == 0) {
+    recv = ex_stack[sp0];
+    if (StrCmp(mn, "hashCode") == 0) {
+      ex_sp = sp0;
+      ex_stack[ex_sp++] = recv & 0xFFFFF;
+      return TRUE;
+    }
+    if (StrCmp(mn, "equals") == 0) {
+      a0 = ex_stack[sp0 + 1];
+      ex_sp = sp0;
+      ex_stack[ex_sp++] = recv == a0;
+      return TRUE;
+    }
+    if (StrCmp(mn, "toString") == 0) {
+      ex_sp = sp0;
+      ex_stack[ex_sp++] = "[object]";
+      return TRUE;
+    }
+    if (StrCmp(mn, "<init>") == 0) {
+      ex_sp = sp0;                       // drop the receiver
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+// PrintStream natives need the receiver to be the PS singleton; they are
+// dispatched the same way but always succeed.
+I64 NativePS(U8 *cn, U8 *mn, U8 *desc, I64 argn)
+{
+  I64 sp0, v, start;
+  sp0 = ex_sp - argn - 1;               // the receiver sits below the args
+  start = jout_n;
+  if (StrCmp(mn, "println") == 0) {
+    if (argn == 1 && desc[1] == 'L' && ex_stack[sp0 + 1] != 0) {
+      PSWriteStr(ex_stack[sp0 + 1](U8 *));
+    } else if (argn == 1) {
+      v = ex_stack[sp0 + 1];
+      PSWriteVal(v, desc, 0);
+    }
+    JOutCh(10);
+    Print(jout + start, "");
+    ex_sp = sp0;
+    return TRUE;
+  }
+  if (StrCmp(mn, "print") == 0) {
+    if (argn == 1 && desc[1] == 'L' && ex_stack[sp0 + 1] != 0) {
+      PSWriteStr(ex_stack[sp0 + 1](U8 *));
+    } else if (argn == 1) {
+      v = ex_stack[sp0 + 1];
+      PSWriteVal(v, desc, 0);
+    }
+    Print(jout + start, "");
+    ex_sp = sp0;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+// ---- the interpreter -------------------------------------------------------
+// Execute method (ccls, mi).  args are already on ex_stack.
+I64 Exec(I64 ccls, I64 mi)
+{
+  I64 result, op, op2, idx, cval, v, v2, aref, aidx, argn, k, k2, tgt, n, i;
   I64 *aptr;
+  U8 *cn, *mn, *desc;
   result = 0;
   csp = 0;
-  ex_locals = MAlloc(m_maxl[mi] * 8 + 8);
-  for (k = 0; k < m_maxl[mi]; k++) ex_locals[k] = 0;
-  ex_locals[0] = arg0;
-  ex_nloc = m_maxl[mi];
-  ex_code = m_code[mi];
-  ex_clen = m_clen[mi];
+  ex_cc = ccls;
+  ex_code = cls_m_code[ccls][mi];
+  ex_clen = cls_m_clen[ccls][mi];
   ex_pc = 0;
   ex_sp = 0;
+  ex_nloc = cls_m_maxl[ccls][mi];
+  ex_locals = MAlloc(ex_nloc * 8 + 8);
+  for (k = 0; k < ex_nloc; k++) ex_locals[k] = 0;
   jvm_steps = 0;
   while (TRUE) {
     jvm_steps++;
@@ -312,6 +755,9 @@ I64 ExecRun(I64 mi, I64 arg0)
     } else if (op >= 0x02 && op <= 0x08) {   // iconst_m1..iconst_5
       ex_stack[ex_sp++] = op - 0x03;
       ex_pc++;
+    } else if (op == 0x09 || op == 0x0a) {   // lconst_0/1
+      ex_stack[ex_sp++] = op - 0x09;
+      ex_pc++;
     } else if (op == 0x10) {            // bipush
       cval = ex_code[ex_pc + 1];
       if (cval >= 128) cval -= 256;
@@ -324,72 +770,110 @@ I64 ExecRun(I64 mi, I64 arg0)
       ex_pc += 3;
     } else if (op == 0x12) {            // ldc
       idx = ex_code[ex_pc + 1];
-      if (cp_tag[idx] == 3) ex_stack[ex_sp++] = cp_num[idx];
-      else if (cp_tag[idx] == 8) ex_stack[ex_sp++] = CpUtf8(cp_a[idx]);
+      if (cls_cp_tag[ex_cc][idx] == 3) ex_stack[ex_sp++] = cls_cp_num[ex_cc][idx];
+      else if (cls_cp_tag[ex_cc][idx] == 5) ex_stack[ex_sp++] = cls_cp_num[ex_cc][idx];
+      else if (cls_cp_tag[ex_cc][idx] == 8) ex_stack[ex_sp++] = CpUtf8(ex_cc, cls_cp_a[ex_cc][idx]);
       else ex_stack[ex_sp++] = 0;
       ex_pc += 2;
-    } else if (op == 0x13) {            // ldc_w
+    } else if (op == 0x13 || op == 0x14) {   // ldc_w / ldc2_w
       idx = RdC2(ex_pc + 1);
-      if (cp_tag[idx] == 3) ex_stack[ex_sp++] = cp_num[idx];
-      else if (cp_tag[idx] == 8) ex_stack[ex_sp++] = CpUtf8(cp_a[idx]);
+      if (cls_cp_tag[ex_cc][idx] == 3 || cls_cp_tag[ex_cc][idx] == 5)
+        ex_stack[ex_sp++] = cls_cp_num[ex_cc][idx];
+      else if (cls_cp_tag[ex_cc][idx] == 8)
+        ex_stack[ex_sp++] = CpUtf8(ex_cc, cls_cp_a[ex_cc][idx]);
       else ex_stack[ex_sp++] = 0;
       ex_pc += 3;
-    } else if (op == 0x15) {            // iload
+    } else if (op == 0x15 || op == 0x19) {   // iload / aload
       ex_stack[ex_sp++] = ex_locals[ex_code[ex_pc + 1]];
       ex_pc += 2;
-    } else if (op == 0x19) {            // aload
+    } else if (op == 0x16 || op == 0x18) {   // lload / dload
       ex_stack[ex_sp++] = ex_locals[ex_code[ex_pc + 1]];
       ex_pc += 2;
     } else if (op >= 0x1a && op <= 0x1d) {   // iload_0..3
       ex_stack[ex_sp++] = ex_locals[op - 0x1a];
       ex_pc++;
+    } else if (op >= 0x1e && op <= 0x21) {   // lload_0..3
+      ex_stack[ex_sp++] = ex_locals[op - 0x1e];
+      ex_pc++;
     } else if (op >= 0x2a && op <= 0x2d) {   // aload_0..3
       ex_stack[ex_sp++] = ex_locals[op - 0x2a];
       ex_pc++;
-    } else if (op == 0x2e || op == 0x33) {   // iaload / baload
+    } else if (op == 0x2e || op == 0x33 || op == 0x35) {  // iaload/baload/laload
       aidx = ex_stack[ex_sp - 1];
       aref = ex_stack[ex_sp - 2];
       ex_sp -= 2;
       aptr = aref;
-      if (aidx < 0 || aidx >= aptr[0]) {
+      if (aidx < 0 || aidx >= aptr[1]) {
         DbgErr1("array index out of range");
         return 0;
       }
-      ex_stack[ex_sp++] = aptr[1 + aidx];
+      ex_stack[ex_sp++] = aptr[2 + aidx];
       ex_pc++;
-    } else if (op == 0x36) {            // istore
+    } else if (op == 0x32) {            // aaload
+      aidx = ex_stack[ex_sp - 1];
+      aref = ex_stack[ex_sp - 2];
+      ex_sp -= 2;
+      aptr = aref;
+      if (aidx < 0 || aidx >= aptr[1]) {
+        DbgErr1("array index out of range");
+        return 0;
+      }
+      ex_stack[ex_sp++] = aptr[2 + aidx];
+      ex_pc++;
+    } else if (op == 0x36 || op == 0x3a) {   // istore / astore
       ex_locals[ex_code[ex_pc + 1]] = ex_stack[--ex_sp];
       ex_pc += 2;
-    } else if (op == 0x3a) {            // astore
+    } else if (op == 0x37 || op == 0x39) {   // lstore / dstore
       ex_locals[ex_code[ex_pc + 1]] = ex_stack[--ex_sp];
       ex_pc += 2;
     } else if (op >= 0x3b && op <= 0x3e) {   // istore_0..3
       ex_locals[op - 0x3b] = ex_stack[--ex_sp];
       ex_pc++;
+    } else if (op >= 0x3f && op <= 0x42) {   // lstore_0..3
+      ex_locals[op - 0x3f] = ex_stack[--ex_sp];
+      ex_pc++;
     } else if (op >= 0x4b && op <= 0x4e) {   // astore_0..3
       ex_locals[op - 0x4b] = ex_stack[--ex_sp];
       ex_pc++;
-    } else if (op >= 0x4f && op <= 0x56) {   // iastore / bastore / castore / sastore
+    } else if (op >= 0x4f && op <= 0x56) {   // iastore/bastore/castore/sastore
       v = ex_stack[ex_sp - 1];
       aidx = ex_stack[ex_sp - 2];
       aref = ex_stack[ex_sp - 3];
       ex_sp -= 3;
       aptr = aref;
-      if (aidx < 0 || aidx >= aptr[0]) {
+      if (aidx < 0 || aidx >= aptr[1]) {
         DbgErr1("array index out of range");
         return 0;
       }
-      aptr[1 + aidx] = v;
+      aptr[2 + aidx] = v;
       ex_pc++;
     } else if (op == 0x57) {            // pop
       ex_sp--;
+      ex_pc++;
+    } else if (op == 0x58) {            // pop2
+      ex_sp -= 2;
       ex_pc++;
     } else if (op == 0x59) {            // dup
       ex_stack[ex_sp] = ex_stack[ex_sp - 1];
       ex_sp++;
       ex_pc++;
+    } else if (op == 0x5a) {            // dup_x1
+      v = ex_stack[ex_sp - 1];
+      ex_stack[ex_sp - 1] = ex_stack[ex_sp - 2];
+      ex_stack[ex_sp - 2] = v;
+      ex_pc++;
+    } else if (op == 0x5c) {            // dup2
+      ex_stack[ex_sp] = ex_stack[ex_sp - 2];
+      ex_stack[ex_sp + 1] = ex_stack[ex_sp - 1];
+      ex_sp += 2;
+      ex_pc++;
     } else if (op == 0x60) {            // iadd
       v = S32(ex_stack[ex_sp - 2] + ex_stack[ex_sp - 1]);
+      ex_sp -= 2;
+      ex_stack[ex_sp++] = v;
+      ex_pc++;
+    } else if (op == 0x61) {            // ladd
+      v = ex_stack[ex_sp - 2] + ex_stack[ex_sp - 1];
       ex_sp -= 2;
       ex_stack[ex_sp++] = v;
       ex_pc++;
@@ -398,8 +882,18 @@ I64 ExecRun(I64 mi, I64 arg0)
       ex_sp -= 2;
       ex_stack[ex_sp++] = v;
       ex_pc++;
+    } else if (op == 0x65) {            // lsub
+      v = ex_stack[ex_sp - 2] - ex_stack[ex_sp - 1];
+      ex_sp -= 2;
+      ex_stack[ex_sp++] = v;
+      ex_pc++;
     } else if (op == 0x68) {            // imul
       v = S32(ex_stack[ex_sp - 2] * ex_stack[ex_sp - 1]);
+      ex_sp -= 2;
+      ex_stack[ex_sp++] = v;
+      ex_pc++;
+    } else if (op == 0x69) {            // lmul
+      v = ex_stack[ex_sp - 2] * ex_stack[ex_sp - 1];
       ex_sp -= 2;
       ex_stack[ex_sp++] = v;
       ex_pc++;
@@ -407,41 +901,87 @@ I64 ExecRun(I64 mi, I64 arg0)
       v = ex_stack[ex_sp - 1];
       v2 = ex_stack[ex_sp - 2];
       ex_sp -= 2;
-      if (v == 0) {
-        DbgErr1("division by zero");
-        return 0;
-      }
+      if (v == 0) { DbgErr1("division by zero"); return 0; }
       if (op == 0x6c) v = S32(v2 / v);
-      else            v = S32(v2 % v);
+      else v = S32(v2 % v);
+      ex_stack[ex_sp++] = v;
+      ex_pc++;
+    } else if (op == 0x6d || op == 0x6f) {   // ldiv / lrem
+      v = ex_stack[ex_sp - 1];
+      v2 = ex_stack[ex_sp - 2];
+      ex_sp -= 2;
+      if (v == 0) { DbgErr1("division by zero"); return 0; }
+      if (op == 0x6d) v = v2 / v;
+      else v = v2 % v;
       ex_stack[ex_sp++] = v;
       ex_pc++;
     } else if (op == 0x70) {            // ineg
       ex_stack[ex_sp - 1] = S32(-ex_stack[ex_sp - 1]);
+      ex_pc++;
+    } else if (op == 0x71) {            // lneg
+      ex_stack[ex_sp - 1] = -ex_stack[ex_sp - 1];
+      ex_pc++;
+    } else if (op == 0x74) {            // i2l
       ex_pc++;
     } else if (op == 0x78) {            // ishl
       v = ex_stack[ex_sp - 2] << (ex_stack[ex_sp - 1] & 31);
       ex_sp -= 2;
       ex_stack[ex_sp++] = S32(v);
       ex_pc++;
+    } else if (op == 0x79) {            // lshl
+      v = ex_stack[ex_sp - 2] << (ex_stack[ex_sp - 1] & 63);
+      ex_sp -= 2;
+      ex_stack[ex_sp++] = v;
+      ex_pc++;
     } else if (op == 0x7a) {            // ishr
       v = ex_stack[ex_sp - 2] >> (ex_stack[ex_sp - 1] & 31);
       ex_sp -= 2;
       ex_stack[ex_sp++] = S32(v);
+      ex_pc++;
+    } else if (op == 0x7b) {            // lshr
+      v = ex_stack[ex_sp - 2] >> (ex_stack[ex_sp - 1] & 63);
+      ex_sp -= 2;
+      ex_stack[ex_sp++] = v;
+      ex_pc++;
+    } else if (op == 0x7c) {            // iushr
+      v = (ex_stack[ex_sp - 2] & 0xFFFFFFFF) >> (ex_stack[ex_sp - 1] & 31);
+      ex_sp -= 2;
+      ex_stack[ex_sp++] = S32(v);
+      ex_pc++;
+    } else if (op == 0x7d) {            // lushr
+      v = ex_stack[ex_sp - 2] >> (ex_stack[ex_sp - 1] & 63);
+      ex_sp -= 2;
+      ex_stack[ex_sp++] = v;
       ex_pc++;
     } else if (op == 0x7e) {            // iand
       v = ex_stack[ex_sp - 2] & ex_stack[ex_sp - 1];
       ex_sp -= 2;
       ex_stack[ex_sp++] = S32(v);
       ex_pc++;
+    } else if (op == 0x7f) {            // land
+      v = ex_stack[ex_sp - 2] & ex_stack[ex_sp - 1];
+      ex_sp -= 2;
+      ex_stack[ex_sp++] = v;
+      ex_pc++;
     } else if (op == 0x80) {            // ior
       v = ex_stack[ex_sp - 2] | ex_stack[ex_sp - 1];
       ex_sp -= 2;
       ex_stack[ex_sp++] = S32(v);
       ex_pc++;
+    } else if (op == 0x81) {            // lor
+      v = ex_stack[ex_sp - 2] | ex_stack[ex_sp - 1];
+      ex_sp -= 2;
+      ex_stack[ex_sp++] = v;
+      ex_pc++;
     } else if (op == 0x82) {            // ixor
       v = ex_stack[ex_sp - 2] ^ ex_stack[ex_sp - 1];
       ex_sp -= 2;
       ex_stack[ex_sp++] = S32(v);
+      ex_pc++;
+    } else if (op == 0x83) {            // lxor
+      v = ex_stack[ex_sp - 2] ^ ex_stack[ex_sp - 1];
+      ex_sp -= 2;
+      ex_stack[ex_sp++] = v;
       ex_pc++;
     } else if (op == 0x84) {            // iinc
       idx = ex_code[ex_pc + 1];
@@ -449,18 +989,62 @@ I64 ExecRun(I64 mi, I64 arg0)
       if (cval >= 128) cval -= 256;
       ex_locals[idx] = S32(ex_locals[idx] + cval);
       ex_pc += 3;
-    } else if (op >= 0x99 && op <= 0x9e) {   // ifeq..ifle
+    } else if (op == 0x85) {            // l2i
+      ex_stack[ex_sp - 1] = S32(ex_stack[ex_sp - 1]);
+      ex_pc++;
+    } else if (op == 0x88) {            // i2b
+      ex_stack[ex_sp - 1] = (ex_stack[ex_sp - 1] << 56) >> 56;
+      ex_pc++;
+    } else if (op == 0x89) {            // i2c
+      ex_stack[ex_sp - 1] = ex_stack[ex_sp - 1] & 0xFFFF;
+      ex_pc++;
+    } else if (op == 0x8a) {            // i2s
+      ex_stack[ex_sp - 1] = (ex_stack[ex_sp - 1] << 48) >> 48;
+      ex_pc++;
+    } else if (op == 0x94) {            // lcmp
+      v = ex_stack[ex_sp - 2];
+      v2 = ex_stack[ex_sp - 1];
+      ex_sp -= 2;
+      if (v > v2) v = 1;
+      else if (v < v2) v = -1;
+      else v = 0;
+      ex_stack[ex_sp++] = v;
+      ex_pc++;
+    } else if (op == 0x99) {            // ifeq
       v = ex_stack[--ex_sp];
       cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
       if (cval >= 32768) cval -= 65536;
-      idx = 0;
-      if (op == 0x99 && v == 0) idx = 1;   // ifeq
-      if (op == 0x9a && v != 0) idx = 1;   // ifne
-      if (op == 0x9b && v < 0) idx = 1;    // iflt
-      if (op == 0x9c && v >= 0) idx = 1;   // ifge
-      if (op == 0x9d && v > 0) idx = 1;    // ifgt
-      if (op == 0x9e && v <= 0) idx = 1;   // ifle
-      if (idx) ex_pc += cval;
+      if (v == 0) ex_pc += cval;
+      else ex_pc += 3;
+    } else if (op == 0x9a) {            // ifne
+      v = ex_stack[--ex_sp];
+      cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
+      if (cval >= 32768) cval -= 65536;
+      if (v != 0) ex_pc += cval;
+      else ex_pc += 3;
+    } else if (op == 0x9b) {            // iflt
+      v = ex_stack[--ex_sp];
+      cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
+      if (cval >= 32768) cval -= 65536;
+      if (v < 0) ex_pc += cval;
+      else ex_pc += 3;
+    } else if (op == 0x9c) {            // ifge
+      v = ex_stack[--ex_sp];
+      cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
+      if (cval >= 32768) cval -= 65536;
+      if (v >= 0) ex_pc += cval;
+      else ex_pc += 3;
+    } else if (op == 0x9d) {            // ifgt
+      v = ex_stack[--ex_sp];
+      cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
+      if (cval >= 32768) cval -= 65536;
+      if (v > 0) ex_pc += cval;
+      else ex_pc += 3;
+    } else if (op == 0x9e) {            // ifle
+      v = ex_stack[--ex_sp];
+      cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
+      if (cval >= 32768) cval -= 65536;
+      if (v <= 0) ex_pc += cval;
       else ex_pc += 3;
     } else if (op >= 0x9f && op <= 0xa4) {   // if_icmpeq..le
       v2 = ex_stack[--ex_sp];
@@ -468,18 +1052,53 @@ I64 ExecRun(I64 mi, I64 arg0)
       cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
       if (cval >= 32768) cval -= 65536;
       idx = 0;
-      if (op == 0x9f && v == v2) idx = 1;  // if_icmpeq
-      if (op == 0xa0 && v != v2) idx = 1;  // if_icmpne
-      if (op == 0xa1 && v < v2) idx = 1;   // if_icmplt
-      if (op == 0xa2 && v >= v2) idx = 1;  // if_icmpge
-      if (op == 0xa3 && v > v2) idx = 1;   // if_icmpgt
-      if (op == 0xa4 && v <= v2) idx = 1;  // if_icmple
+      if (op == 0x9f && v == v2) idx = 1;
+      if (op == 0xa0 && v != v2) idx = 1;
+      if (op == 0xa1 && v < v2) idx = 1;
+      if (op == 0xa2 && v >= v2) idx = 1;
+      if (op == 0xa3 && v > v2) idx = 1;
+      if (op == 0xa4 && v <= v2) idx = 1;
+      if (idx) ex_pc += cval;
+      else ex_pc += 3;
+    } else if (op >= 0xa5 && op <= 0xa6) {   // if_acmpeq / if_acmpne
+      v2 = ex_stack[--ex_sp];
+      v = ex_stack[--ex_sp];
+      cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
+      if (cval >= 32768) cval -= 65536;
+      idx = 0;
+      if (op == 0xa5 && v == v2) idx = 1;
+      if (op == 0xa6 && v != v2) idx = 1;
       if (idx) ex_pc += cval;
       else ex_pc += 3;
     } else if (op == 0xa7) {            // goto
       cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
       if (cval >= 32768) cval -= 65536;
       ex_pc += cval;
+    } else if (op == 0xa9) {            // ret (wide-only; jsr-less code ok)
+      ex_pc = ex_locals[ex_code[ex_pc + 1]];
+    } else if (op == 0xaa) {            // tableswitch
+      i = ex_pc;
+      i = (i + 4) & -4;                 // pad to 4
+      v = ex_stack[--ex_sp];
+      cval = RdI4s(i);
+      idx = RdI4s(i + 4);
+      k = RdI4s(i + 8);
+      if (v >= idx && v <= k) ex_pc = i + 12 + (v - idx) * 4;
+      else ex_pc = i + cval;
+    } else if (op == 0xab) {            // lookupswitch
+      i = ex_pc;
+      i = (i + 4) & -4;
+      v = ex_stack[--ex_sp];
+      cval = RdI4s(i);
+      n = RdI4s(i + 8);
+      idx = 0;
+      ex_pc = i + 12 + cval;
+      for (k = 0; k < n; k++) {
+        if (RdI4s(i + 12 + k * 8) == v) {
+          ex_pc = i + 12 + k * 8 + RdI4s(i + 16 + k * 8);
+          idx = 1;
+        }
+      }
     } else if (op == 0xac) {            // ireturn
       result = ex_stack[--ex_sp];
       Free(ex_locals);
@@ -491,6 +1110,20 @@ I64 ExecRun(I64 mi, I64 arg0)
       ex_sp = c_sp[csp];
       ex_nloc = c_nloc[csp];
       ex_locals = c_loc[csp];
+      ex_cc = c_cc[csp];
+      ex_stack[ex_sp++] = result;
+    } else if (op == 0xad || op == 0xb0) {   // lreturn / areturn
+      result = ex_stack[--ex_sp];
+      Free(ex_locals);
+      if (csp == 0) return result;
+      csp--;
+      ex_code = c_code[csp];
+      ex_clen = c_clen[csp];
+      ex_pc = c_pc[csp];
+      ex_sp = c_sp[csp];
+      ex_nloc = c_nloc[csp];
+      ex_locals = c_loc[csp];
+      ex_cc = c_cc[csp];
       ex_stack[ex_sp++] = result;
     } else if (op == 0xb1) {            // return
       Free(ex_locals);
@@ -502,61 +1135,192 @@ I64 ExecRun(I64 mi, I64 arg0)
       ex_sp = c_sp[csp];
       ex_nloc = c_nloc[csp];
       ex_locals = c_loc[csp];
-    } else if (op == 0xb4) {            // getstatic
+      ex_cc = c_cc[csp];
+    } else if (op == 0xb2) {            // getstatic
       idx = RdC2(ex_pc + 1);
-      idx = cp_a[cp_b[idx]];            // NAT name idx
-      ex_stack[ex_sp++] = GetStatic(CpUtf8(idx));
-      ex_pc += 3;
-    } else if (op == 0xb5) {            // putstatic
-      idx = RdU2(ex_pc + 1);
-      v = ex_stack[--ex_sp];
-      idx = cp_a[cp_b[idx]];
-      PutStatic(CpUtf8(idx), v);
-      ex_pc += 3;
-    } else if (op == 0xb8) {            // invokestatic
-      idx = RdC2(ex_pc + 1);
-      cval = cp_a[idx];                 // class idx
-      k = cp_b[idx];                    // NAT idx
-      if (StrCmp(CpUtf8(cp_a[cval]), "Hos") == 0) {
-        // builtin: print / println on ints
-        v = ex_stack[--ex_sp];
-        if (StrCmp(CpUtf8(cp_a[k]), "print") == 0) DbgInt(v);
-        else { DbgInt(v); DbgStrLn(""); }
-        ex_pc += 3;
-      } else {
-        mi = FindMethod(cp_a[k], cp_b[k]);
-        if (mi < 0) {
-          DbgErr2(CpUtf8(cp_a[cval]), CpUtf8(cp_a[k]));
-          return 0;
+      cval = cls_cp_a[ex_cc][idx];      // class idx
+      k = cls_cp_b[ex_cc][idx];         // NAT idx
+      cn = CpUtf8(ex_cc, cls_cp_a[ex_cc][cval]);
+      mn = CpUtf8(ex_cc, cls_cp_a[ex_cc][k]);
+      v = 0;
+      if (StrCmp(cn, "java/lang/System") == 0) {
+        if (StrCmp(mn, "out") == 0) {
+          // the PrintStream singleton
+          aptr = MAlloc(2 * 8);
+          aptr[0] = JVM_PS_MAGIC;
+          aptr[1] = 1;
+          v = aptr;
         }
-        // switch frames; carry the top DescArgs arguments into locals
-        c_code[csp] = ex_code;
-        c_clen[csp] = ex_clen;
-        c_pc[csp] = ex_pc + 3;
-        c_sp[csp] = ex_sp - DescArgs(CpUtf8(m_desc[mi]));
-        c_nloc[csp] = ex_nloc;
-        c_loc[csp] = ex_locals;
+      }
+      if (v == 0) v = GetStaticC(ex_cc, mn);
+      ex_stack[ex_sp++] = v;
+      ex_pc += 3;
+    } else if (op == 0xb3) {            // putstatic
+      idx = RdC2(ex_pc + 1);
+      v = ex_stack[--ex_sp];
+      cval = cls_cp_a[ex_cc][idx];
+      k = cls_cp_b[ex_cc][idx];
+      PutStaticC(ex_cc, CpUtf8(ex_cc, cls_cp_a[ex_cc][k]), v);
+      ex_pc += 3;
+    } else if (op == 0xb4) {            // getfield
+      idx = RdC2(ex_pc + 1);
+      cval = cls_cp_b[ex_cc][idx];      // NAT idx
+      aref = ex_stack[ex_sp - 1];
+      aptr = aref;
+      k = FieldSlot(aptr[1], CpUtf8(ex_cc, cls_cp_a[ex_cc][cval]));
+      ex_stack[ex_sp - 1] = aptr[k];
+      ex_pc += 3;
+    } else if (op == 0xb5) {            // putfield
+      idx = RdC2(ex_pc + 1);
+      cval = cls_cp_b[ex_cc][idx];
+      v = ex_stack[--ex_sp];
+      aref = ex_stack[--ex_sp];
+      aptr = aref;
+      k = FieldSlot(aptr[1], CpUtf8(ex_cc, cls_cp_a[ex_cc][cval]));
+      aptr[k] = v;
+      ex_pc += 3;
+    } else if (op == 0xb6 || op == 0xb7 || op == 0xb8) {  // invokevirtual/special/static
+      idx = RdC2(ex_pc + 1);
+      cval = cls_cp_a[ex_cc][idx];      // class idx
+      k = cls_cp_b[ex_cc][idx];         // NAT idx
+      cn = CpUtf8(ex_cc, cls_cp_a[ex_cc][cval]);
+      mn = CpUtf8(ex_cc, cls_cp_a[ex_cc][k]);
+      desc = CpUtf8(ex_cc, cls_cp_b[ex_cc][k]);
+      argn = DescArgs(desc);
+      // virtual/special calls carry the receiver below the args
+      if (op != 0xb8 && NativePS(cn, mn, desc, argn)) { ex_pc += 3; continue; }
+      if (op != 0xb8 && NativeCall(cn, mn, desc, 1)) { ex_pc += 3; continue; }
+      if (op == 0xb8 && NativeCall(cn, mn, desc, 0)) { ex_pc += 3; continue; }
+      // resolve the class
+      tgt = ClsFind(cn);
+      if (tgt < 0) {
+        DbgErr1("class not found");
+        return 0;
+      }
+      if (op == 0xb6) {                 // virtual: walk from the receiver
+        aref = ex_stack[ex_sp - argn - 1];
+        aptr = aref;
+        k2 = FindMethodWalk(aptr[1], mn, desc);
+      } else {
+        k2 = FindMethodWalk(tgt, mn, desc);
+      }
+      if (k2 < 0) {
+        DbgErr1("method not found");
+        return 0;
+      }
+      tgt = k2 >> 16;
+      mi = k2 & 0xFFFF;
+      // push the frame; the receiver (virtual/special) goes to locals[0]
+      c_code[csp] = ex_code;
+      c_clen[csp] = ex_clen;
+      c_pc[csp] = ex_pc + 3;
+      c_nloc[csp] = ex_nloc;
+      c_loc[csp] = ex_locals;
+      c_cc[csp] = ex_cc;
+      if (op == 0xb8) {
+        c_sp[csp] = ex_sp - argn;
         csp++;
-        argn = DescArgs(CpUtf8(m_desc[mi]));
-        ex_locals = MAlloc(m_maxl[mi] * 8 + 8);
-        for (k = 0; k < m_maxl[mi]; k++) ex_locals[k] = 0;
+        ex_locals = MAlloc(cls_m_maxl[tgt][mi] * 8 + 8);
+        for (k = 0; k < cls_m_maxl[tgt][mi]; k++) ex_locals[k] = 0;
         for (k = 0; k < argn; k++)
           ex_locals[k] = ex_stack[c_sp[csp - 1] + k];
         ex_sp = c_sp[csp - 1] + argn;
-        ex_nloc = m_maxl[mi];
-        ex_code = m_code[mi];
-        ex_clen = m_clen[mi];
-        ex_pc = 0;
+      } else {
+        c_sp[csp] = ex_sp - argn - 1;
+        csp++;
+        ex_locals = MAlloc(cls_m_maxl[tgt][mi] * 8 + 8);
+        for (k = 0; k < cls_m_maxl[tgt][mi]; k++) ex_locals[k] = 0;
+        ex_locals[0] = ex_stack[c_sp[csp - 1]];
+        for (k = 0; k < argn; k++)
+          ex_locals[k + 1] = ex_stack[c_sp[csp - 1] + 1 + k];
+        ex_sp = c_sp[csp - 1] + argn + 1;
       }
+      ex_nloc = cls_m_maxl[tgt][mi];
+      ex_cc = tgt;
+      ex_code = cls_m_code[tgt][mi];
+      ex_clen = cls_m_clen[tgt][mi];
+      ex_pc = 0;
+    } else if (op == 0xbb) {            // new
+      idx = RdC2(ex_pc + 1);
+      cval = cls_cp_a[ex_cc][idx];      // Class entries carry the name idx
+      cn = CpUtf8(ex_cc, cval);
+      tgt = ClsFind(cn);
+      if (tgt < 0) {
+        JOutStr("Loaded classes:");
+        for (k = 0; k < cls_count; k++) { JOutCh(' '); JOutStr(cls_name[k]); }
+        JOutCh(10);
+        JOutStr("new wanted: "); JOutStr(cn); JOutCh(10);
+        DbgErr1("class not found for new");
+        return 0;
+      }
+      ex_stack[ex_sp++] = NewObj(tgt);
+      ex_pc += 3;
     } else if (op == 0xbc) {            // newarray
       aref = ex_stack[--ex_sp];
       ex_stack[ex_sp++] = NewArray(aref);
       ex_pc += 2;
+    } else if (op == 0xbd) {            // anewarray
+      aref = ex_stack[--ex_sp];
+      ex_stack[ex_sp++] = NewArray(aref);
+      ex_pc += 3;
     } else if (op == 0xbe) {            // arraylength
       aref = ex_stack[--ex_sp];
       aptr = aref;
-      ex_stack[ex_sp++] = aptr[0];
+      ex_stack[ex_sp++] = aptr[1];
       ex_pc++;
+    } else if (op == 0xbf) {            // athrow
+      DbgErr1("athrow not supported");
+      return 0;
+    } else if (op == 0xc0) {            // checkcast
+      ex_pc += 3;
+    } else if (op == 0xc1) {            // instanceof
+      aref = ex_stack[--ex_sp];
+      idx = RdC2(ex_pc + 1);
+      cval = cls_cp_a[ex_cc][idx];      // Class entries carry the name idx
+      cn = CpUtf8(ex_cc, cval);
+      v = 0;
+      if (aref) {
+        aptr = aref;
+        tgt = ClsFind(cn);
+        k = aptr[1];
+        while (k >= 0) {
+          if (cls_name[k] && StrCmp(cls_name[k], cn) == 0) { v = 1; break; }
+          k = cls_super[k];
+        }
+        if (tgt < 0 && !v) v = 0;
+      }
+      ex_stack[ex_sp++] = v;
+      ex_pc += 3;
+    } else if (op == 0xc4) {            // wide
+      op2 = ex_code[ex_pc + 1];
+      idx = (ex_code[ex_pc + 2] << 8) | ex_code[ex_pc + 3];
+      if (op2 == 0x15 || op2 == 0x19) {  // iload/aload
+        ex_stack[ex_sp++] = ex_locals[idx];
+        ex_pc += 6;
+      } else if (op2 == 0x36 || op2 == 0x3a) {  // istore/astore
+        ex_locals[idx] = ex_stack[--ex_sp];
+        ex_pc += 6;
+      } else if (op2 == 0x84) {          // iinc
+        cval = (ex_code[ex_pc + 4] << 8) | ex_code[ex_pc + 5];
+        if (cval >= 32768) cval -= 65536;
+        ex_locals[idx] = S32(ex_locals[idx] + cval);
+        ex_pc += 6;
+      } else {
+        DbgErr1("wide: unsupported");
+        return 0;
+      }
+    } else if (op == 0xc6) {            // ifnull
+      v = ex_stack[--ex_sp];
+      cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
+      if (cval >= 32768) cval -= 65536;
+      if (v == 0) ex_pc += cval;
+      else ex_pc += 3;
+    } else if (op == 0xc7) {            // ifnonnull
+      v = ex_stack[--ex_sp];
+      cval = (ex_code[ex_pc + 1] << 8) | ex_code[ex_pc + 2];
+      if (cval >= 32768) cval -= 65536;
+      if (v != 0) ex_pc += cval;
+      else ex_pc += 3;
     } else {
       DbgErr1("unimplemented opcode");
       return 0;
@@ -564,114 +1328,45 @@ I64 ExecRun(I64 mi, I64 arg0)
   }
 }
 
-// ---- embedded demo class (javac --release 8 JvmDemo.java) ----------------
-I64 kbytes_len = 668;
-U8 kbytes[668];
-  kbytes[0]=0xCA; kbytes[1]=0xFE; kbytes[2]=0xBA; kbytes[3]=0xBE; kbytes[4]=0x00; kbytes[5]=0x00; kbytes[6]=0x00; kbytes[7]=0x34;
-  kbytes[8]=0x00; kbytes[9]=0x22; kbytes[10]=0x0A; kbytes[11]=0x00; kbytes[12]=0x02; kbytes[13]=0x00; kbytes[14]=0x03; kbytes[15]=0x07;
-  kbytes[16]=0x00; kbytes[17]=0x04; kbytes[18]=0x0C; kbytes[19]=0x00; kbytes[20]=0x05; kbytes[21]=0x00; kbytes[22]=0x06; kbytes[23]=0x01;
-  kbytes[24]=0x00; kbytes[25]=0x10; kbytes[26]=0x6A; kbytes[27]=0x61; kbytes[28]=0x76; kbytes[29]=0x61; kbytes[30]=0x2F; kbytes[31]=0x6C;
-  kbytes[32]=0x61; kbytes[33]=0x6E; kbytes[34]=0x67; kbytes[35]=0x2F; kbytes[36]=0x4F; kbytes[37]=0x62; kbytes[38]=0x6A; kbytes[39]=0x65;
-  kbytes[40]=0x63; kbytes[41]=0x74; kbytes[42]=0x01; kbytes[43]=0x00; kbytes[44]=0x06; kbytes[45]=0x3C; kbytes[46]=0x69; kbytes[47]=0x6E;
-  kbytes[48]=0x69; kbytes[49]=0x74; kbytes[50]=0x3E; kbytes[51]=0x01; kbytes[52]=0x00; kbytes[53]=0x03; kbytes[54]=0x28; kbytes[55]=0x29;
-  kbytes[56]=0x56; kbytes[57]=0x0A; kbytes[58]=0x00; kbytes[59]=0x08; kbytes[60]=0x00; kbytes[61]=0x09; kbytes[62]=0x07; kbytes[63]=0x00;
-  kbytes[64]=0x0A; kbytes[65]=0x0C; kbytes[66]=0x00; kbytes[67]=0x0B; kbytes[68]=0x00; kbytes[69]=0x0C; kbytes[70]=0x01; kbytes[71]=0x00;
-  kbytes[72]=0x07; kbytes[73]=0x4A; kbytes[74]=0x76; kbytes[75]=0x6D; kbytes[76]=0x44; kbytes[77]=0x65; kbytes[78]=0x6D; kbytes[79]=0x6F;
-  kbytes[80]=0x01; kbytes[81]=0x00; kbytes[82]=0x03; kbytes[83]=0x66; kbytes[84]=0x69; kbytes[85]=0x62; kbytes[86]=0x01; kbytes[87]=0x00;
-  kbytes[88]=0x04; kbytes[89]=0x28; kbytes[90]=0x49; kbytes[91]=0x29; kbytes[92]=0x49; kbytes[93]=0x0A; kbytes[94]=0x00; kbytes[95]=0x0E;
-  kbytes[96]=0x00; kbytes[97]=0x0F; kbytes[98]=0x07; kbytes[99]=0x00; kbytes[100]=0x10; kbytes[101]=0x0C; kbytes[102]=0x00; kbytes[103]=0x11;
-  kbytes[104]=0x00; kbytes[105]=0x12; kbytes[106]=0x01; kbytes[107]=0x00; kbytes[108]=0x03; kbytes[109]=0x48; kbytes[110]=0x6F; kbytes[111]=0x73;
-  kbytes[112]=0x01; kbytes[113]=0x00; kbytes[114]=0x05; kbytes[115]=0x70; kbytes[116]=0x72; kbytes[117]=0x69; kbytes[118]=0x6E; kbytes[119]=0x74;
-  kbytes[120]=0x01; kbytes[121]=0x00; kbytes[122]=0x04; kbytes[123]=0x28; kbytes[124]=0x49; kbytes[125]=0x29; kbytes[126]=0x56; kbytes[127]=0x0A;
-  kbytes[128]=0x00; kbytes[129]=0x0E; kbytes[130]=0x00; kbytes[131]=0x14; kbytes[132]=0x0C; kbytes[133]=0x00; kbytes[134]=0x15; kbytes[135]=0x00;
-  kbytes[136]=0x12; kbytes[137]=0x01; kbytes[138]=0x00; kbytes[139]=0x07; kbytes[140]=0x70; kbytes[141]=0x72; kbytes[142]=0x69; kbytes[143]=0x6E;
-  kbytes[144]=0x74; kbytes[145]=0x6C; kbytes[146]=0x6E; kbytes[147]=0x0A; kbytes[148]=0x00; kbytes[149]=0x08; kbytes[150]=0x00; kbytes[151]=0x17;
-  kbytes[152]=0x0C; kbytes[153]=0x00; kbytes[154]=0x18; kbytes[155]=0x00; kbytes[156]=0x0C; kbytes[157]=0x01; kbytes[158]=0x00; kbytes[159]=0x0A;
-  kbytes[160]=0x73; kbytes[161]=0x69; kbytes[162]=0x65; kbytes[163]=0x76; kbytes[164]=0x65; kbytes[165]=0x43; kbytes[166]=0x6F; kbytes[167]=0x75;
-  kbytes[168]=0x6E; kbytes[169]=0x74; kbytes[170]=0x01; kbytes[171]=0x00; kbytes[172]=0x04; kbytes[173]=0x43; kbytes[174]=0x6F; kbytes[175]=0x64;
-  kbytes[176]=0x65; kbytes[177]=0x01; kbytes[178]=0x00; kbytes[179]=0x0F; kbytes[180]=0x4C; kbytes[181]=0x69; kbytes[182]=0x6E; kbytes[183]=0x65;
-  kbytes[184]=0x4E; kbytes[185]=0x75; kbytes[186]=0x6D; kbytes[187]=0x62; kbytes[188]=0x65; kbytes[189]=0x72; kbytes[190]=0x54; kbytes[191]=0x61;
-  kbytes[192]=0x62; kbytes[193]=0x6C; kbytes[194]=0x65; kbytes[195]=0x01; kbytes[196]=0x00; kbytes[197]=0x0D; kbytes[198]=0x53; kbytes[199]=0x74;
-  kbytes[200]=0x61; kbytes[201]=0x63; kbytes[202]=0x6B; kbytes[203]=0x4D; kbytes[204]=0x61; kbytes[205]=0x70; kbytes[206]=0x54; kbytes[207]=0x61;
-  kbytes[208]=0x62; kbytes[209]=0x6C; kbytes[210]=0x65; kbytes[211]=0x07; kbytes[212]=0x00; kbytes[213]=0x1D; kbytes[214]=0x01; kbytes[215]=0x00;
-  kbytes[216]=0x02; kbytes[217]=0x5B; kbytes[218]=0x5A; kbytes[219]=0x01; kbytes[220]=0x00; kbytes[221]=0x03; kbytes[222]=0x72; kbytes[223]=0x75;
-  kbytes[224]=0x6E; kbytes[225]=0x01; kbytes[226]=0x00; kbytes[227]=0x03; kbytes[228]=0x28; kbytes[229]=0x29; kbytes[230]=0x49; kbytes[231]=0x01;
-  kbytes[232]=0x00; kbytes[233]=0x0A; kbytes[234]=0x53; kbytes[235]=0x6F; kbytes[236]=0x75; kbytes[237]=0x72; kbytes[238]=0x63; kbytes[239]=0x65;
-  kbytes[240]=0x46; kbytes[241]=0x69; kbytes[242]=0x6C; kbytes[243]=0x65; kbytes[244]=0x01; kbytes[245]=0x00; kbytes[246]=0x0C; kbytes[247]=0x4A;
-  kbytes[248]=0x76; kbytes[249]=0x6D; kbytes[250]=0x44; kbytes[251]=0x65; kbytes[252]=0x6D; kbytes[253]=0x6F; kbytes[254]=0x2E; kbytes[255]=0x6A;
-  kbytes[256]=0x61; kbytes[257]=0x76; kbytes[258]=0x61; kbytes[259]=0x00; kbytes[260]=0x21; kbytes[261]=0x00; kbytes[262]=0x08; kbytes[263]=0x00;
-  kbytes[264]=0x02; kbytes[265]=0x00; kbytes[266]=0x00; kbytes[267]=0x00; kbytes[268]=0x00; kbytes[269]=0x00; kbytes[270]=0x04; kbytes[271]=0x00;
-  kbytes[272]=0x01; kbytes[273]=0x00; kbytes[274]=0x05; kbytes[275]=0x00; kbytes[276]=0x06; kbytes[277]=0x00; kbytes[278]=0x01; kbytes[279]=0x00;
-  kbytes[280]=0x19; kbytes[281]=0x00; kbytes[282]=0x00; kbytes[283]=0x00; kbytes[284]=0x1D; kbytes[285]=0x00; kbytes[286]=0x01; kbytes[287]=0x00;
-  kbytes[288]=0x01; kbytes[289]=0x00; kbytes[290]=0x00; kbytes[291]=0x00; kbytes[292]=0x05; kbytes[293]=0x2A; kbytes[294]=0xB7; kbytes[295]=0x00;
-  kbytes[296]=0x01; kbytes[297]=0xB1; kbytes[298]=0x00; kbytes[299]=0x00; kbytes[300]=0x00; kbytes[301]=0x01; kbytes[302]=0x00; kbytes[303]=0x1A;
-  kbytes[304]=0x00; kbytes[305]=0x00; kbytes[306]=0x00; kbytes[307]=0x06; kbytes[308]=0x00; kbytes[309]=0x01; kbytes[310]=0x00; kbytes[311]=0x00;
-  kbytes[312]=0x00; kbytes[313]=0x01; kbytes[314]=0x00; kbytes[315]=0x09; kbytes[316]=0x00; kbytes[317]=0x0B; kbytes[318]=0x00; kbytes[319]=0x0C;
-  kbytes[320]=0x00; kbytes[321]=0x01; kbytes[322]=0x00; kbytes[323]=0x19; kbytes[324]=0x00; kbytes[325]=0x00; kbytes[326]=0x00; kbytes[327]=0x3A;
-  kbytes[328]=0x00; kbytes[329]=0x03; kbytes[330]=0x00; kbytes[331]=0x01; kbytes[332]=0x00; kbytes[333]=0x00; kbytes[334]=0x00; kbytes[335]=0x15;
-  kbytes[336]=0x1A; kbytes[337]=0x05; kbytes[338]=0xA2; kbytes[339]=0x00; kbytes[340]=0x05; kbytes[341]=0x1A; kbytes[342]=0xAC; kbytes[343]=0x1A;
-  kbytes[344]=0x04; kbytes[345]=0x64; kbytes[346]=0xB8; kbytes[347]=0x00; kbytes[348]=0x07; kbytes[349]=0x1A; kbytes[350]=0x05; kbytes[351]=0x64;
-  kbytes[352]=0xB8; kbytes[353]=0x00; kbytes[354]=0x07; kbytes[355]=0x60; kbytes[356]=0xAC; kbytes[357]=0x00; kbytes[358]=0x00; kbytes[359]=0x00;
-  kbytes[360]=0x02; kbytes[361]=0x00; kbytes[362]=0x1A; kbytes[363]=0x00; kbytes[364]=0x00; kbytes[365]=0x00; kbytes[366]=0x0A; kbytes[367]=0x00;
-  kbytes[368]=0x02; kbytes[369]=0x00; kbytes[370]=0x00; kbytes[371]=0x00; kbytes[372]=0x03; kbytes[373]=0x00; kbytes[374]=0x07; kbytes[375]=0x00;
-  kbytes[376]=0x04; kbytes[377]=0x00; kbytes[378]=0x1B; kbytes[379]=0x00; kbytes[380]=0x00; kbytes[381]=0x00; kbytes[382]=0x03; kbytes[383]=0x00;
-  kbytes[384]=0x01; kbytes[385]=0x07; kbytes[386]=0x00; kbytes[387]=0x09; kbytes[388]=0x00; kbytes[389]=0x18; kbytes[390]=0x00; kbytes[391]=0x0C;
-  kbytes[392]=0x00; kbytes[393]=0x01; kbytes[394]=0x00; kbytes[395]=0x19; kbytes[396]=0x00; kbytes[397]=0x00; kbytes[398]=0x00; kbytes[399]=0x87;
-  kbytes[400]=0x00; kbytes[401]=0x03; kbytes[402]=0x00; kbytes[403]=0x05; kbytes[404]=0x00; kbytes[405]=0x00; kbytes[406]=0x00; kbytes[407]=0x39;
-  kbytes[408]=0x1A; kbytes[409]=0x04; kbytes[410]=0x60; kbytes[411]=0xBC; kbytes[412]=0x04; kbytes[413]=0x4C; kbytes[414]=0x03; kbytes[415]=0x3D;
-  kbytes[416]=0x05; kbytes[417]=0x3E; kbytes[418]=0x1D; kbytes[419]=0x1A; kbytes[420]=0xA3; kbytes[421]=0x00; kbytes[422]=0x2B; kbytes[423]=0x2B;
-  kbytes[424]=0x1D; kbytes[425]=0x33; kbytes[426]=0x9A; kbytes[427]=0x00; kbytes[428]=0x1F; kbytes[429]=0x84; kbytes[430]=0x02; kbytes[431]=0x01;
-  kbytes[432]=0x1D; kbytes[433]=0x1D; kbytes[434]=0x68; kbytes[435]=0x36; kbytes[436]=0x04; kbytes[437]=0x15; kbytes[438]=0x04; kbytes[439]=0x1A;
-  kbytes[440]=0xA3; kbytes[441]=0x00; kbytes[442]=0x11; kbytes[443]=0x2B; kbytes[444]=0x15; kbytes[445]=0x04; kbytes[446]=0x04; kbytes[447]=0x54;
-  kbytes[448]=0x15; kbytes[449]=0x04; kbytes[450]=0x1D; kbytes[451]=0x60; kbytes[452]=0x36; kbytes[453]=0x04; kbytes[454]=0xA7; kbytes[455]=0xFF;
-  kbytes[456]=0xEF; kbytes[457]=0x84; kbytes[458]=0x03; kbytes[459]=0x01; kbytes[460]=0xA7; kbytes[461]=0xFF; kbytes[462]=0xD6; kbytes[463]=0x1C;
-  kbytes[464]=0xAC; kbytes[465]=0x00; kbytes[466]=0x00; kbytes[467]=0x00; kbytes[468]=0x02; kbytes[469]=0x00; kbytes[470]=0x1A; kbytes[471]=0x00;
-  kbytes[472]=0x00; kbytes[473]=0x00; kbytes[474]=0x22; kbytes[475]=0x00; kbytes[476]=0x08; kbytes[477]=0x00; kbytes[478]=0x00; kbytes[479]=0x00;
-  kbytes[480]=0x07; kbytes[481]=0x00; kbytes[482]=0x06; kbytes[483]=0x00; kbytes[484]=0x08; kbytes[485]=0x00; kbytes[486]=0x08; kbytes[487]=0x00;
-  kbytes[488]=0x09; kbytes[489]=0x00; kbytes[490]=0x0F; kbytes[491]=0x00; kbytes[492]=0x0A; kbytes[493]=0x00; kbytes[494]=0x15; kbytes[495]=0x00;
-  kbytes[496]=0x0B; kbytes[497]=0x00; kbytes[498]=0x18; kbytes[499]=0x00; kbytes[500]=0x0C; kbytes[501]=0x00; kbytes[502]=0x31; kbytes[503]=0x00;
-  kbytes[504]=0x09; kbytes[505]=0x00; kbytes[506]=0x37; kbytes[507]=0x00; kbytes[508]=0x0F; kbytes[509]=0x00; kbytes[510]=0x1B; kbytes[511]=0x00;
-  kbytes[512]=0x00; kbytes[513]=0x00; kbytes[514]=0x14; kbytes[515]=0x00; kbytes[516]=0x04; kbytes[517]=0xFE; kbytes[518]=0x00; kbytes[519]=0x0A;
-  kbytes[520]=0x07; kbytes[521]=0x00; kbytes[522]=0x1C; kbytes[523]=0x01; kbytes[524]=0x01; kbytes[525]=0xFC; kbytes[526]=0x00; kbytes[527]=0x12;
-  kbytes[528]=0x01; kbytes[529]=0xFA; kbytes[530]=0x00; kbytes[531]=0x13; kbytes[532]=0xFA; kbytes[533]=0x00; kbytes[534]=0x05; kbytes[535]=0x00;
-  kbytes[536]=0x09; kbytes[537]=0x00; kbytes[538]=0x1E; kbytes[539]=0x00; kbytes[540]=0x1F; kbytes[541]=0x00; kbytes[542]=0x01; kbytes[543]=0x00;
-  kbytes[544]=0x19; kbytes[545]=0x00; kbytes[546]=0x00; kbytes[547]=0x00; kbytes[548]=0x6D; kbytes[549]=0x00; kbytes[550]=0x03; kbytes[551]=0x00;
-  kbytes[552]=0x02; kbytes[553]=0x00; kbytes[554]=0x00; kbytes[555]=0x00; kbytes[556]=0x31; kbytes[557]=0x10; kbytes[558]=0x0F; kbytes[559]=0xB8;
-  kbytes[560]=0x00; kbytes[561]=0x07; kbytes[562]=0xB8; kbytes[563]=0x00; kbytes[564]=0x0D; kbytes[565]=0x10; kbytes[566]=0x14; kbytes[567]=0xB8;
-  kbytes[568]=0x00; kbytes[569]=0x07; kbytes[570]=0xB8; kbytes[571]=0x00; kbytes[572]=0x13; kbytes[573]=0x11; kbytes[574]=0x03; kbytes[575]=0xE8;
-  kbytes[576]=0xB8; kbytes[577]=0x00; kbytes[578]=0x16; kbytes[579]=0xB8; kbytes[580]=0x00; kbytes[581]=0x0D; kbytes[582]=0x03; kbytes[583]=0x3B;
-  kbytes[584]=0x04; kbytes[585]=0x3C; kbytes[586]=0x1B; kbytes[587]=0x10; kbytes[588]=0x64; kbytes[589]=0xA3; kbytes[590]=0x00; kbytes[591]=0x0F;
-  kbytes[592]=0x1A; kbytes[593]=0x1B; kbytes[594]=0x1B; kbytes[595]=0x68; kbytes[596]=0x60; kbytes[597]=0x3B; kbytes[598]=0x84; kbytes[599]=0x01;
-  kbytes[600]=0x01; kbytes[601]=0xA7; kbytes[602]=0xFF; kbytes[603]=0xF1; kbytes[604]=0x1A; kbytes[605]=0xAC; kbytes[606]=0x00; kbytes[607]=0x00;
-  kbytes[608]=0x00; kbytes[609]=0x02; kbytes[610]=0x00; kbytes[611]=0x1A; kbytes[612]=0x00; kbytes[613]=0x00; kbytes[614]=0x00; kbytes[615]=0x1A;
-  kbytes[616]=0x00; kbytes[617]=0x06; kbytes[618]=0x00; kbytes[619]=0x00; kbytes[620]=0x00; kbytes[621]=0x12; kbytes[622]=0x00; kbytes[623]=0x08;
-  kbytes[624]=0x00; kbytes[625]=0x13; kbytes[626]=0x00; kbytes[627]=0x10; kbytes[628]=0x00; kbytes[629]=0x14; kbytes[630]=0x00; kbytes[631]=0x19;
-  kbytes[632]=0x00; kbytes[633]=0x15; kbytes[634]=0x00; kbytes[635]=0x1B; kbytes[636]=0x00; kbytes[637]=0x16; kbytes[638]=0x00; kbytes[639]=0x2F;
-  kbytes[640]=0x00; kbytes[641]=0x17; kbytes[642]=0x00; kbytes[643]=0x1B; kbytes[644]=0x00; kbytes[645]=0x00; kbytes[646]=0x00; kbytes[647]=0x0A;
-  kbytes[648]=0x00; kbytes[649]=0x02; kbytes[650]=0xFD; kbytes[651]=0x00; kbytes[652]=0x1D; kbytes[653]=0x01; kbytes[654]=0x01; kbytes[655]=0xFA;
-  kbytes[656]=0x00; kbytes[657]=0x11; kbytes[658]=0x00; kbytes[659]=0x01; kbytes[660]=0x00; kbytes[661]=0x20; kbytes[662]=0x00; kbytes[663]=0x00;
-  kbytes[664]=0x00; kbytes[665]=0x02; kbytes[666]=0x00; kbytes[667]=0x21;
-DbgStrLn("HolyJVM v0.1: Java bytecode interpreter on TempleOS");
-kbuf = kbytes;
-klen = kbytes_len;
-ParseClass();
-DbgStrLn("HolyJVM: class parsed");
-jvm_dbg = 0;
-while (jvm_dbg < m_count) {
-  Dbg2(CpUtf8(m_name[jvm_dbg]), CpUtf8(m_desc[jvm_dbg]));
-  jvm_dbg++;
+// ---- embedded classes ------------------------------------------------------
+// ---- class payload ---------------------------------------------------------
+// The compiled classes are NOT embedded: they are read at runtime from
+// ::/HC-CLASSES.BIN (count, then len+bytes per class), which keeps the
+// interpreter source small and lets the class library grow independently.
+
+U0 JvmRunAll()
+{
+  I64 i, mi, d, sz = 0;
+  U8 buf[64];
+  kbuf = FileRead("::/Home/HC-CLASSES.BIN", &sz);
+  if (!kbuf) kbuf = FileRead("HC-CLASSES.BIN", &sz);
+  if (!kbuf) {
+    DbgErr1("no ::/Home/HC-CLASSES.BIN on the boot drive");
+    return;
+  }
+  ParseAll();
+  for (i = 0; i < cls_count; i++) {
+    mi = FindMethodIn(i, "main", "([Ljava/lang/String;)V");
+    if (mi >= 0) {
+      Exec(i, mi);
+      break;
+    }
+  }
+  // write the captured output for the host-side test comparison
+#ifdef __HCC__
+  printf("%s", jout);
+  {
+    U0 *f;
+    f = fopen("jvm_out_host.txt", "w");
+    fwrite(jout, 1, jout_n, f);
+    fclose(f);
+  }
+#else
+  for (d = 'C'; d <= 'P'; d++) {
+    StrPrint(buf, "%c:/JVM_OUT.TXT", d);
+    if (FileWrite(buf, jout, jout_n) > 0) break;
+  }
+#endif
 }
-DbgInt(m_count);
-DbgStrLn(" methods parsed");
-I64 jvm_entry = FindMethodByName("run", "()I");
-DbgInt(jvm_entry);
-DbgStrLn(" = jvm_entry");
-I64 jvm_res = 0;
-if (jvm_entry < 0) {
-  DbgErr1("no run()I found");
-} else {
-  jvm_res = ExecRun(jvm_entry, 0);
-  DbgResult(jvm_res);
-  // park so the supervisor's post-compile DocClear doesn't erase the output
-  while (TRUE) Sleep(100);
-}
+
+JvmRunAll;
