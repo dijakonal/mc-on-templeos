@@ -1,5 +1,19 @@
 # HolyCraft — Minecraft in TempleOS/HolyC
 
+Three goals drive this repository:
+
+1. **Run actual Minecraft (Java bytecode) on TempleOS** — in a VM and on real
+   hardware.  The foundation is `src/JVM.HC` (HolyJVM), a Java bytecode
+   interpreter in HolyC, plus the GPU layer below as its graphics backend.
+   See *Roadmap*.
+2. **A reusable toolchain** — everything here is plain Python + HolyC with no
+   hidden state: patch an official TempleOS ISO, generate HolyC sources,
+   convert textures from a Minecraft jar you own, boot and test headless.
+   Other people can reuse any piece standalone.
+3. **Installable on a fresh TempleOS install** — the distribution CD below
+   installs the game (and its dependencies: the atlas and the HolyJVM) onto
+   a fresh official TempleOS install with one boot; no manual steps.
+
 A from-scratch voxel sandbox written in **HolyC** for **TempleOS**. No JVM, no
 networking, no C libraries: it renders directly into `gr.dc->body` at 640x480
 in TempleOS's 16-color palette.
@@ -14,6 +28,18 @@ text/error screen. Build the bootable CDs yourself with
 `TempleOS-HolyCraft.ISO` boots the 16-color game from the live CD — no typing,
 no mounting, no second disk required; `TempleOS-HolyCraft-GPU.ISO` boots the
 layered build.
+
+## Distribution CD: install on a fresh TempleOS
+
+`scripts/build_dist_iso.py` builds `TempleOS-HolyCraft-DIST.ISO` from the
+pristine official ISO: a `/Home`-based file payload (the installer, the game,
+the atlas, HolyJVM) whose Once.HC auto-runs the installer at boot.  Boot this
+CD on any TempleOS machine with a writable drive attached — a fresh official
+install works — and the installer copies the game to that drive, puts the
+atlas in `::/Downloads` and registers `#include "::/MCRAFT.HC"` in the drive's
+`Once.HC`.  Reboot and the game compiles and starts.  The installer never
+creates directories (TempleOS's FAT32 `DirMkdir` double-faults), runs in its
+own spawned task, and only ever adds files.
 
 ## Real Minecraft textures
 
@@ -56,6 +82,7 @@ strip, grass and leaves get the plains-biome tints.
 | `run-qemu.sh`, `make-fat-image.sh`, `fat.img` | Optional: boot stock TempleOS with the source on an MBR/FAT32 disk |
 | `screenshots/` | QEMU screenshots proving boot, walking, breaking, placing and both graphics backends |
 | `compile-linux.sh` | Builds `build/mcraft`, a native Linux binary with an SDL2 window |
+| `dist/`, `scripts/build_dist_iso.py` | The distribution CD: an on-TempleOS installer for fresh official installs |
 | `patches/hcc-scientific-notation.patch` | Required hcc lexer fix for the Linux port (scientific-notation literals) |
 | `src/compat_hcc.HC`, `src/compat_gpu.HC`, `src/compat_font.HC` | Linux shims, SDL2 GPU blit/input layer, 8x8 HUD font |
 | `scripts/raster_ab_test.py` | Boots the GPU ISO against an endpoint-affine baseline ISO and diffs them (rasterizer regression test) |
@@ -377,3 +404,21 @@ python3 scripts/gpu_hud.py /tmp/opencode/gpu_fallback_check.png
   (`?:`, `continue`, initializer lists, forward references, function-like
   macros). A local helper named `peps` is used instead of `eps`, which is a
   built-in TempleOS macro for machine epsilon.
+
+## Roadmap: actual Minecraft on TempleOS
+
+* **Done — HolyJVM**: a Java bytecode interpreter in HolyC (`src/JVM.HC`),
+  verified against a host JDK on the demo class set (`src/java/`,
+  `scripts/build_jvm_demo.py`, javac `--release 8`).
+* **Next — mc2jvm pipeline**: a converter that takes a Minecraft jar *the user
+  owns*, extracts assets into the atlas/filesystem layout and emits class
+  bytecode HolyJVM can load, the same way `make_atlas_from_minecraft.py`
+  handles textures.  Mojang code/assets are never redistributed.
+* **Then — the platform shim**: a LWJGL/OpenGL-1.x subset written against
+  HolyGL (the renderer already speaks eye-space polygons + textures), plus
+  the slice of the Java class library Minecraft touches (nio, math, strings).
+* **Perf**: HolyJVM will need a JIT pass; the GPU layer's stage timers exist
+  to steer that work.
+* **Real hardware**: the VBE driver programs Bochs registers (QEMU).  Real
+  hardware needs a boot-time VBE mode set (boot-sector work) or a ZealOS-style
+  kernel VBE mode; the installer and game code are hardware-agnostic.
