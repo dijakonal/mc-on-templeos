@@ -44,17 +44,17 @@ I64 main()
   f = fopen("atlas.bin", "rb");
   if (!f) { printf("no atlas.bin\n"); return 1; }
   fread(atlas, 1, 65536, f);
-  // the FILE holds one full-bright copy; tile 3 origin in U32 units
+  // sand tile 9 (k=9), full-bright file copy, origin = 16 + 2048
   ap = atlas;
-  ap += 3 * 16;
+  ap += 9 * 16 + (9 >> 3) * 128 * 16;
   HGLInit(myfb, 256, 256, 256, 4.0, 4.5);
   for (i = 0; i < 65536; i++) hgl_fb[i] = GpuRgb(30, 40, 60);
   HGLSetFog(GpuRgb(169, 214, 242));
   HGLSetProjection(300.0);
   ex[0] = -1.2; ey[0] = -0.6; ez[0] = 3.0;
   ex[1] =  1.2; ey[1] = -0.6; ez[1] = 3.0;
-  ex[2] =  1.2; ey[2] =  0.6; ez[2] = 9.0;
-  ex[3] = -1.2; ey[3] =  0.6; ez[3] = 9.0;
+  ex[2] =  1.2; ey[2] =  0.6; ez[2] = 4.0;
+  ex[3] = -1.2; ey[3] =  0.6; ez[3] = 4.0;
   uu[0] = 0;    vv[0] = 0;
   uu[1] = 4096; vv[1] = 0;
   uu[2] = 4096; vv[2] = 4096;

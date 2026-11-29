@@ -4,7 +4,7 @@
 Reads 16x16 block textures from a Minecraft client jar (PrismLauncher
 keeps them under libraries/com/mojang/minecraft/<ver>/) and packs them
 into the HolyCraft atlas layout: 128x128 RGBA, 8x8 tiles of 16x16,
-tile = blk*3 + variant (0 top, 1 side, 2 bottom), bytes B,G,R,A.
+tile = (blk-1)*3 + variant (0 top, 1 side, 2 bottom), bytes B,G,R,A.
 
 Grayscale biome-tint textures (grass top, leaves) are multiplied by
 their plains-biome colors; water comes from frame 0 of the animation
@@ -36,7 +36,7 @@ LEAF_TINT = (0x77, 0xAB, 0x2F)
 WATER_TINT = (0x3F, 0x76, 0xE4)
 WATER_ALPHA = 180
 
-# tile = blk*3 + variant: (top, side, bottom) -> (file, tint)
+# tile = (blk-1)*3 + variant: (top, side, bottom) -> (file, tint)
 BLOCKS = {
     1:  # B_GRASS
         (("grass_block_top", GRASS_TINT), ("grass_block_side", None),

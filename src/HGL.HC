@@ -306,7 +306,7 @@ U0 HGLLoadAtlas()
     for (t = 0; t < 48; t++)
       for (my = 0; my < 8; my++)
         for (mx = 0; mx < 8; mx++) {
-          src = hgl_atlas + l * 16384 + (t & 7) * 16 + (t >> 3) * 128;
+          src = hgl_atlas + l * 16384 + (t & 7) * 16 + (t >> 3) * 128 * 16;
           dst = hgl_mip + l * 3072 + t * 64;
           r = 0;  g = 0;  b = 0;  a = 0;
           for (y = 0; y < 2; y++)
@@ -360,7 +360,7 @@ U0 HGLFace(I64 fi)
     lightidx = IClamp(lightidx, 0, 15);
     k = hgl_texb[fi];                  // tile index
     hgl_atlas_p = hgl_atlas + lightidx * 16384
-                + (k & 7) * 16 + (k >> 3) * ATLAS_W;
+                + (k & 7) * 16 + (k >> 3) * ATLAS_W * 16;
     hgl_atlas_stride = ATLAS_W;
     hgl_shift = 8;
     hgl_mip_p = hgl_mip + lightidx * 3072 + k * 64;
